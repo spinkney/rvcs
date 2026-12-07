@@ -1,0 +1,515 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use rvcs::diagram::Diagram;
+use rvcs::error::RvcsError;
+use rvcs::json_util::parse_strict_json;
+use rvcs::rational::{Rat, parse_fraction, rat_frac, rat_int};
+use rvcs::semantics::{analyze, compare};
+
+fn examples_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples")
+}
+
+fn truth_expression(values: &[bool], names: &[&str]) -> String {
+    if names.is_empty() {
+        return if values[0] { "True" } else { "False" }.to_string();
+    }
+    let mid = values.len() / 2;
+    let low = truth_expression(&values[..mid], &names[1..]);
+    let high = truth_expression(&values[mid..], &names[1..]);
+    format!("({high} if {} else {low})", names[0])
+}
+
+#[test]
+fn every_three_input_boolean_function_against_truth_table() {
+    let names = ["a", "b", "c"];
+    let weights = [rat_frac(1, 3), rat_frac(3, 4), rat_frac(1, 5)];
+    let mut points = Vec::new();
+    for a in [false, true] {
+        for b in [false, true] {
+            for c in [false, true] {
+                points.push([a, b, c]);
+            }
+        }
+    }
+    let one = rat_int(1);
+    let masses: Vec<Rat> = points
+        .iter()
+        .map(|x| {
+            x.iter()
+                .zip(&weights)
+                .map(|(&bit, p)| if bit { p.clone() } else { &one - p })
+                .fold(rat_int(1), |acc, v| acc * v)
+        })
+        .collect();
+
+    let mut prob_map = BTreeMap::new();
+    for (n, w) in names.iter().zip(&weights) {
+        prob_map.insert((*n).to_string(), w.clone());
+    }
+
+    for code in 0u16..256 {
+        let table: Vec<bool> = (0..8).map(|i| (code & (1 << i)) != 0).collect();
+        let source = format!(
+            "def f(a, b, c):\n    return {}",
+            truth_expression(&table, &names)
+        );
+        let report = analyze(source.as_bytes(), "f", &prob_map, None).unwrap();
+
+        let p_yes: Rat = (0..8)
+            .filter(|&idx| table[idx])
+            .map(|idx| masses[idx].clone())
+            .fold(rat_int(0), |a, b| a + b);
+        assert_eq!(
+            parse_fraction(report["output_true_probability"].as_str().unwrap()).unwrap(),
+            p_yes,
+            "code={code}"
+        );
+
+        let inputs = report["inputs"].as_array().unwrap();
+        for (i, row) in inputs.iter().enumerate() {
+            let p_joint: Rat = (0..8)
+                .filter(|&idx| points[idx][i] && table[idx])
+                .map(|idx| masses[idx].clone())
+                .fold(rat_int(0), |a, b| a + b);
+            assert_eq!(
+                row["marginal_independent"].as_bool().unwrap(),
+                p_joint == &p_yes * &weights[i]
+            );
+
+            let mut pivot = rat_int(0);
+            let mut best_error = rat_int(0);
+            let mut expected_variance = rat_int(0);
+
+            for o0 in [false, true] {
+                for o1 in [false, true] {
+                    let other = [o0, o1];
+                    let mut pair_indices = [0usize; 2];
+                    for (z_idx, z) in [false, true].into_iter().enumerate() {
+                        let mut pt = [false; 3];
+                        let mut oi = 0;
+                        for pos in 0..3 {
+                            if pos == i {
+                                pt[pos] = z;
+                            } else {
+                                pt[pos] = other[oi];
+                                oi += 1;
+                            }
+                        }
+                        pair_indices[z_idx] = points.iter().position(|p| p == &pt).unwrap();
+                    }
+                    let total = &masses[pair_indices[0]] + &masses[pair_indices[1]];
+                    let mut yes = rat_int(0);
+                    for &p_idx in &pair_indices {
+                        if table[p_idx] {
+                            yes += &masses[p_idx];
+                        }
+                    }
+                    let no = &total - &yes;
+                    best_error += if yes <= no { yes.clone() } else { no.clone() };
+                    expected_variance += (&yes * &no) / &total;
+                    if table[pair_indices[0]] != table[pair_indices[1]] {
+                        pivot += total;
+                    }
+                }
+            }
+
+            assert_eq!(
+                parse_fraction(row["pivot_probability"].as_str().unwrap()).unwrap(),
+                pivot
+            );
+            assert_eq!(
+                parse_fraction(row["best_error_without_input"].as_str().unwrap()).unwrap(),
+                best_error
+            );
+            assert_eq!(
+                parse_fraction(row["expected_conditional_variance"].as_str().unwrap()).unwrap(),
+                expected_variance
+            );
+            assert_eq!(
+                row["conditionally_independent"].as_bool().unwrap(),
+                expected_variance == rat_int(0)
+            );
+            assert_eq!(
+                row["removable_from_body"].as_bool().unwrap(),
+                pivot == rat_int(0)
+            );
+
+            if let Some(witness) = row["witness"].as_object() {
+                let fixed = witness["fixed"].as_object().unwrap();
+                let mut pair_vals = [false; 2];
+                for (vi, value) in [false, true].into_iter().enumerate() {
+                    let mut pt = [false; 3];
+                    for (ni, &nm) in names.iter().enumerate() {
+                        pt[ni] = if ni == i {
+                            value
+                        } else {
+                            fixed[nm].as_bool().unwrap()
+                        };
+                    }
+                    let idx = points.iter().position(|p| p == &pt).unwrap();
+                    pair_vals[vi] = table[idx];
+                }
+                assert_ne!(pair_vals[0], pair_vals[1]);
+                assert_eq!(
+                    pair_vals[0],
+                    witness["output_when_false"].as_bool().unwrap()
+                );
+                assert_eq!(pair_vals[1], witness["output_when_true"].as_bool().unwrap());
+            }
+        }
+
+        if let Some(proposal) = report["rewrite"].as_object() {
+            let ret_stmt = proposal["return_statement"].as_str().unwrap();
+            let rewritten_fn = format!("def f(a, b, c):\n    {ret_stmt}\n");
+            let cmp = compare(
+                source.as_bytes(),
+                rewritten_fn.as_bytes(),
+                "f",
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            assert!(cmp["equivalent"].as_bool().unwrap());
+        }
+    }
+}
+
+#[test]
+fn xor_and_disappearing_shared_mask() {
+    let source = fs::read(examples_dir().join("policy.py")).unwrap();
+    let parity = analyze(&source, "parity", &BTreeMap::new(), None).unwrap();
+    for row in parity["inputs"].as_array().unwrap() {
+        assert!(row["marginal_independent"].as_bool().unwrap());
+        assert!(!row["conditionally_independent"].as_bool().unwrap());
+        assert_eq!(row["pivot_probability"].as_str().unwrap(), "1");
+        assert_eq!(row["best_error_without_input"].as_str().unwrap(), "1/2");
+    }
+    let mask = analyze(&source, "same_bucket", &BTreeMap::new(), None).unwrap();
+    assert_eq!(
+        mask["rewrite"]["return_statement"].as_str().unwrap(),
+        "return left == right"
+    );
+    let rem: Vec<bool> = mask["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["removable_from_body"].as_bool().unwrap())
+        .collect();
+    assert_eq!(rem, vec![false, false, true]);
+    assert!(
+        mask["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["marginal_independent"].as_bool().unwrap())
+    );
+}
+
+#[test]
+fn revision_comparison_and_product_law() {
+    let old = fs::read(examples_dir().join("policy.py")).unwrap();
+    let new = fs::read(examples_dir().join("policy_v2.py")).unwrap();
+    for (weight, expected) in [("1/2", "1/8"), ("1/100", "1/400"), ("0", "0")] {
+        let mut probs = BTreeMap::new();
+        probs.insert("expedited".to_string(), parse_fraction(weight).unwrap());
+        let report = compare(&old, &new, "release", &probs, None).unwrap();
+        assert!(!report["equivalent"].as_bool().unwrap());
+        assert_eq!(report["probability_changed"].as_str().unwrap(), expected);
+        assert_eq!(
+            report["witness"],
+            serde_json::json!({
+                "input": {"approved": true, "signed": false, "expedited": true},
+                "old_return": false,
+                "new_return": true,
+            })
+        );
+    }
+    let equal = compare(&old, &new, "same_bucket", &BTreeMap::new(), None).unwrap();
+    assert!(equal["equivalent"].as_bool().unwrap());
+    assert_eq!(equal["old_behavior_id"], equal["new_behavior_id"]);
+    assert!(equal["witness"].is_null());
+}
+
+#[test]
+fn zero_mass_does_not_delete_an_essential_input() {
+    let mut probs = BTreeMap::new();
+    probs.insert("a".to_string(), rat_int(0));
+    let report = analyze(b"def f(a, b): return a and b", "f", &probs, None).unwrap();
+    let inputs = report["inputs"].as_array().unwrap();
+    for row in inputs {
+        assert!(row["conditionally_independent"].as_bool().unwrap());
+        assert!(!row["removable_from_body"].as_bool().unwrap());
+        assert!(!row["witness"].is_null());
+    }
+    assert_eq!(inputs[1]["pivot_probability"].as_str().unwrap(), "0");
+}
+
+#[test]
+fn same_output_distribution_different_returns() {
+    let old = b"def f(a, b): return a";
+    let new = b"def f(a, b): return b";
+    assert_eq!(
+        analyze(old, "f", &BTreeMap::new(), None).unwrap()["output_true_probability"],
+        analyze(new, "f", &BTreeMap::new(), None).unwrap()["output_true_probability"]
+    );
+    assert_eq!(
+        compare(old, new, "f", &BTreeMap::new(), None).unwrap()["probability_changed"],
+        "1/2"
+    );
+}
+
+#[test]
+fn correlated_workload_risk() {
+    let wl = parse_strict_json(
+        br#"{"inputs":["a","b"],"counts":{"00":6,"01":1,"10":2,"11":1}}"#,
+        "dup",
+    )
+    .unwrap();
+    let report = analyze(b"def f(a,b): return a ^ b", "f", &BTreeMap::new(), Some(&wl)).unwrap();
+    assert_eq!(report["output_true_probability"].as_str().unwrap(), "3/10");
+    let row = &report["inputs"].as_array().unwrap()[0];
+    assert!(!row["marginal_independent"].as_bool().unwrap());
+    assert!(!row["conditionally_independent"].as_bool().unwrap());
+    assert_eq!(row["pivot_probability"].as_str().unwrap(), "1");
+    assert_eq!(row["best_error_without_input"].as_str().unwrap(), "3/10");
+    assert_eq!(
+        row["expected_conditional_variance"].as_str().unwrap(),
+        "1/5"
+    );
+}
+
+#[test]
+fn all_three_input_functions_and_all_drop_predictors_on_a_joint_law() {
+    let names = ["a", "b", "c"];
+    let frequencies = [7i64, 1, 0, 3, 0, 2, 4, 0];
+    let total: i64 = frequencies.iter().sum();
+    let wl_json = serde_json::json!({
+        "inputs": ["a", "b", "c"],
+        "counts": {
+            "000": 7, "001": 1, "010": 0, "011": 3,
+            "100": 0, "101": 2, "110": 4, "111": 0
+        }
+    });
+    let wl = parse_strict_json(&serde_json::to_vec(&wl_json).unwrap(), "dup").unwrap();
+
+    let points: Vec<[bool; 3]> = (0..8)
+        .map(|i| [(i & 4) != 0, (i & 2) != 0, (i & 1) != 0])
+        .collect();
+    let groups = [[false, false], [false, true], [true, false], [true, true]];
+
+    for code in 0u16..256 {
+        let output: Vec<bool> = (0..8).map(|i| (code & (1 << i)) != 0).collect();
+        let func = format!("def f(a,b,c): return {}", truth_expression(&output, &names));
+        let report = analyze(func.as_bytes(), "f", &BTreeMap::new(), Some(&wl)).unwrap();
+        let rows = report["inputs"].as_array().unwrap();
+
+        for (i, row) in rows.iter().enumerate() {
+            let contexts: Vec<[bool; 2]> = points
+                .iter()
+                .map(|bits| {
+                    let mut ctx = [false; 2];
+                    let mut k = 0;
+                    for pos in 0..3 {
+                        if pos != i {
+                            ctx[k] = bits[pos];
+                            k += 1;
+                        }
+                    }
+                    ctx
+                })
+                .collect();
+
+            let mut min_err = i64::MAX;
+            for guess_mask in 0..16 {
+                let mut err = 0;
+                for j in 0..8 {
+                    let g_idx = groups.iter().position(|g| g == &contexts[j]).unwrap();
+                    let pred = (guess_mask & (1 << g_idx)) != 0;
+                    if pred != output[j] {
+                        err += frequencies[j];
+                    }
+                }
+                min_err = min_err.min(err);
+            }
+            assert_eq!(
+                parse_fraction(row["best_error_without_input"].as_str().unwrap()).unwrap(),
+                rat_frac(min_err, total)
+            );
+
+            let mut independent = true;
+            for ctx in &groups {
+                let mut n = 0;
+                let mut ny = 0;
+                let mut nz = 0;
+                let mut nyz = 0;
+                for j in 0..8 {
+                    if &contexts[j] == ctx {
+                        n += frequencies[j];
+                        if output[j] {
+                            ny += frequencies[j];
+                        }
+                        if points[j][i] {
+                            nz += frequencies[j];
+                        }
+                        if output[j] && points[j][i] {
+                            nyz += frequencies[j];
+                        }
+                    }
+                }
+                independent = independent && (n * nyz == ny * nz);
+            }
+            assert_eq!(
+                row["conditionally_independent"].as_bool().unwrap(),
+                independent
+            );
+        }
+    }
+}
+
+#[test]
+fn log_independence_with_off_support_counterexample() {
+    let wl_bytes = fs::read(examples_dir().join("paired_calls.json")).unwrap();
+    let wl = parse_strict_json(&wl_bytes, "dup").unwrap();
+    let source = fs::read(examples_dir().join("policy.py")).unwrap();
+    let report = analyze(&source, "same_bucket", &BTreeMap::new(), Some(&wl)).unwrap();
+    assert_eq!(report["output_true_probability"].as_str().unwrap(), "1");
+    let inputs = report["inputs"].as_array().unwrap();
+    for row in inputs {
+        assert!(row["conditionally_independent"].as_bool().unwrap());
+        assert_eq!(row["best_error_without_input"].as_str().unwrap(), "0");
+    }
+    let pivots: Vec<&str> = inputs
+        .iter()
+        .map(|r| r["pivot_probability"].as_str().unwrap())
+        .collect();
+    assert_eq!(pivots, vec!["1", "1", "0"]);
+    let rem: Vec<bool> = inputs
+        .iter()
+        .map(|r| r["removable_from_body"].as_bool().unwrap())
+        .collect();
+    assert_eq!(rem, vec![false, false, true]);
+
+    let constant = b"def same_bucket(left,right,mask): return True";
+    let delta = compare(&source, constant, "same_bucket", &BTreeMap::new(), Some(&wl)).unwrap();
+    assert!(!delta["equivalent"].as_bool().unwrap());
+    assert_eq!(delta["probability_changed"].as_str().unwrap(), "0");
+    assert!(!delta["witness"].is_null());
+}
+
+#[test]
+fn invalid_histograms() {
+    let bad_workloads = [
+        r#"{"inputs":["other"],"counts":{"0":1}}"#,
+        r#"{"inputs":["a"],"counts":{}}"#,
+        r#"{"inputs":["a"],"counts":{"0":-2}}"#,
+        r#"{"inputs":["a"],"counts":{"0":1.2}}"#,
+        r#"{"inputs":["a"],"counts":{"00":1}}"#,
+        r#"{"inputs":["a"],"counts":{"x":2}}"#,
+    ];
+    for raw in bad_workloads {
+        let wl = parse_strict_json(raw.as_bytes(), "dup").unwrap();
+        assert!(analyze(b"def f(a): return a", "f", &BTreeMap::new(), Some(&wl)).is_err());
+    }
+}
+
+#[test]
+fn local_assignment_guard_and_branch_scope() {
+    let source = b"def f(a, b, c):\n    opposite = not a\n    if c:\n        combined = (a | b) & (opposite | b)\n        return combined\n    return b\n";
+    let report = analyze(source, "f", &BTreeMap::new(), None).unwrap();
+    assert_eq!(
+        report["rewrite"]["return_statement"].as_str().unwrap(),
+        "return b"
+    );
+}
+
+#[test]
+fn zero_arguments_and_constant() {
+    let rep = analyze(b"def f(): return True", "f", &BTreeMap::new(), None).unwrap();
+    assert_eq!(rep["domain_size"].as_u64().unwrap(), 1);
+    let diff = compare(
+        b"def f(): return True",
+        b"def f(): return False",
+        "f",
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(diff["probability_changed"].as_str().unwrap(), "1");
+    assert_eq!(diff["witness"]["input"], serde_json::json!({}));
+}
+
+#[test]
+fn unsupported_code_and_interface_changes() {
+    let sources: [&[u8]; 10] = [
+        b"def f(a): print(a); return a",
+        b"def f(a): return outer(a)",
+        b"def f(a): return 1",
+        b"def f(a):\n    if a:\n        return True",
+        b"def f(a): return a\nf = None",
+        b"def f(a): return a\ndef f(b): return b",
+        b"def f(a=True): return a",
+        b"def f(a): return a\n@decorate\ndef g(): return False",
+        b"def f(a): return unrelated",
+        b"def f(a): a = not a; return a",
+    ];
+    for src in sources {
+        assert!(
+            analyze(src, "f", &BTreeMap::new(), None).is_err(),
+            "expected error for {:?}",
+            std::str::from_utf8(src)
+        );
+    }
+
+    let err = compare(
+        b"def f(a,b): return a",
+        b"def f(b,a): return a",
+        "f",
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("interfaces differ"), "{err}");
+
+    let mut bad_p = BTreeMap::new();
+    bad_p.insert("b".to_string(), rat_int(1));
+    assert!(
+        analyze(b"def f(a): return a", "f", &bad_p, None)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown probability")
+    );
+
+    let mut out_of_range = BTreeMap::new();
+    out_of_range.insert("a".to_string(), rat_int(2));
+    assert!(
+        analyze(b"def f(a): return a", "f", &out_of_range, None)
+            .unwrap_err()
+            .to_string()
+            .contains("lie in")
+    );
+}
+
+#[test]
+fn resource_limit_is_an_error() {
+    let err = Diagram::new(vec!["a".to_string(), "b".to_string()], 1).unwrap_err();
+    assert!(matches!(err, RvcsError::DiagramLimit(_)));
+}
+
+#[test]
+fn parity_64_inputs_without_enumerating_domain() {
+    let names: Vec<String> = (0..64).map(|i| format!("x{i}")).collect();
+    let code = format!(
+        "def f({}): return {}",
+        names.join(", "),
+        names.join(" ^ ")
+    );
+    let report = analyze(code.as_bytes(), "f", &BTreeMap::new(), None).unwrap();
+    assert_eq!(report["domain_size"].to_string(), "18446744073709551616");
+    let inputs = report["inputs"].as_array().unwrap();
+    assert!(inputs.iter().all(|r| r["pivot_probability"] == "1"));
+    assert!(inputs.iter().all(|r| r["marginal_independent"] == true));
+}

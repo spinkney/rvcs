@@ -1,0 +1,458 @@
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use rvcs::editplan::which_executable;
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rvcs"))
+}
+
+fn project_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+struct TestRepo {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl TestRepo {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let r = Self { _tmp: tmp, root };
+        r.cli(&["init"], None);
+        r
+    }
+
+    fn cli(&self, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .current_dir(&self.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(bytes) = input {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "rvcs {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn cli_err(&self, args: &[&str]) -> String {
+        let out = Command::new(bin_path())
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for {:?}", args);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let mut v = args.to_vec();
+        v.push("--json");
+        serde_json::from_slice(&self.cli(&v, None)).unwrap()
+    }
+
+    fn make_plan(&self, script: Option<&str>, extra: Option<Value>) -> Value {
+        let default_script =
+            "import sys\nx=int(sys.stdin.readline(),16)\nx=abs(x)\nx=abs(x)\nprint(x%2)\n";
+        fs::write(self.root.join("run.py"), script.unwrap_or(default_script)).unwrap();
+        let mut config = json!({
+            "runner": ["python3", "run.py"],
+            "scan_duplicates": ["run.py"],
+            "epsilon": "1/3",
+            "alpha": "1/5",
+            "discovery_seeds": ["0".repeat(32), format!("{}1", "0".repeat(31))],
+        });
+        if let Some(Value::Object(m)) = extra {
+            for (k, v) in m {
+                config.as_object_mut().unwrap().insert(k, v);
+            }
+        }
+        fs::write(
+            self.root.join("audit.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        self.cli(&["commit", "-m", "freeze", "run.py", "audit.json"], None);
+        self.json(&["plan", "main", "audit.json"])
+    }
+}
+
+#[test]
+fn numbers_trees_and_binary_edits() {
+    let repo = TestRepo::new();
+    let mut raw = Vec::with_capacity(512);
+    for _ in 0..2 {
+        for b in 0..=255u8 {
+            raw.push(b);
+        }
+    }
+    let bin_file = repo.root.join("binary");
+    fs::write(&bin_file, &raw).unwrap();
+    fs::set_permissions(&bin_file, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.cli(&["commit", "-m", "binary", "binary"], None);
+
+    let cases: [(&[&str], &[u8]); 3] = [
+        (&["number", "main", "binary"], &raw),
+        (&["number", "main", "binary", "--span", "0:2"], &raw[..2]),
+        (&["number", "main", "binary", "--span", "2:2"], &[]),
+    ];
+    for (args, expected) in cases {
+        let code = repo.cli(args, None);
+        let decoded: Value = serde_json::from_slice(&repo.cli(&["decode"], Some(&code))).unwrap();
+        assert_eq!(
+            hex::decode(decoded["data_hex"].as_str().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    let tree_code = repo.cli(&["number", "main"], None);
+    let tree: Value = serde_json::from_slice(&repo.cli(&["decode"], Some(&tree_code))).unwrap();
+    assert_eq!(
+        tree["files"],
+        json!([{
+            "data_hex": hex::encode(&raw),
+            "executable": true,
+            "path_hex": hex::encode(b"binary"),
+        }])
+    );
+
+    let err = repo.cli_err(&["number", "main", "binary", "--span", "3:900"]);
+    assert!(err.contains("outside"), "{err}");
+
+    let plan = repo.make_plan(
+        None,
+        Some(json!({
+            "scan_duplicates": [],
+            "edits": [{
+                "name": "compress span",
+                "path": "binary",
+                "start": 1,
+                "end": 4,
+                "replacement_hex": "00",
+            }],
+        })),
+    );
+    let edit = &plan["edits"][0];
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&raw[..1]);
+    expected.push(0);
+    expected.extend_from_slice(&raw[4..]);
+
+    let eid = plan["evidence_id"].as_str().unwrap();
+    assert_eq!(repo.cli(&["proposal", eid, "1"], None), expected);
+    let num = repo.cli(
+        &["number", edit["candidate_tree"].as_str().unwrap(), "binary"],
+        None,
+    );
+    assert_eq!(
+        String::from_utf8(num).unwrap().trim(),
+        format!("0x146{}", hex::encode(&expected))
+    );
+}
+
+#[test]
+fn one_stream_across_retries_concurrent_requests_and_discovery() {
+    let repo = TestRepo::new();
+    let plan = repo.make_plan(None, None);
+    let plan_id = plan["evidence_id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        repo.json(&["plan", "main", "audit.json"])["evidence_id"]
+            .as_str()
+            .unwrap(),
+        plan_id
+    );
+    assert_eq!(
+        repo.json(&["profile", &plan_id])["edits"][0]["paired_risk"],
+        "0"
+    );
+    assert_eq!(
+        repo.json(&["audit", &plan_id, "1", "--to", "0"])["trials"],
+        0
+    );
+
+    {
+        let db = Connection::open(repo.root.join(".rvcs/store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS edit_trials
+             (plan TEXT NOT NULL, arm INTEGER NOT NULL, t INTEGER NOT NULL, seed TEXT NOT NULL,
+              status TEXT CHECK(status IN ('agree','different','unassessable')), detail BLOB,
+              PRIMARY KEY(plan,arm,t));",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO edit_trials(plan,arm,t,seed) VALUES (?1,?2,?3,?4)",
+            params![plan_id, 1i64, 1i64, "ab".repeat(16)],
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        repo.root.join("run.py"),
+        "raise RuntimeError('uncommitted')\n",
+    )
+    .unwrap();
+
+    let run_audit = |root: PathBuf, pid: String| {
+        thread::spawn(move || {
+            let out = Command::new(bin_path())
+                .args(["audit", &pid, "1", "--to", "8", "--json"])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        })
+    };
+    let h1 = run_audit(repo.root.clone(), plan_id.clone());
+    let h2 = run_audit(repo.root.clone(), plan_id.clone());
+    let r1 = h1.join().unwrap();
+    let r2 = h2.join().unwrap();
+    assert_eq!(r1, r2);
+    assert_eq!(r1["observed_differences"], 0);
+    assert_eq!(r1["unassessable"], 0);
+
+    repo.cli(&["replay", &plan_id, "1", &"ff".repeat(16)], None);
+
+    let db = Connection::open(repo.root.join(".rvcs/store.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT t,seed,status FROM edit_trials ORDER BY t")
+        .unwrap();
+    let trials: Vec<(i64, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(trials.len(), 8);
+    assert_eq!(trials[0], (1, "ab".repeat(16), "agree".to_string()));
+
+    let reports_out = String::from_utf8(repo.cli(&["reports"], None)).unwrap();
+    let audit_eid = r1["evidence_id"].as_str().unwrap();
+    assert!(reports_out.contains(audit_eid));
+    let fetched: Value = serde_json::from_slice(&repo.cli(&["evidence", audit_eid], None)).unwrap();
+    assert_eq!(r1, fetched);
+}
+
+#[test]
+fn failure_counts_as_loss_even_when_both_fail() {
+    let repo = TestRepo::new();
+    let plan = repo.make_plan(Some("x=0\nx=0\nraise RuntimeError('failed')\n"), None);
+    let pid = plan["evidence_id"].as_str().unwrap();
+    assert_eq!(
+        repo.json(&["profile", pid])["edits"][0]["status"],
+        "incomplete"
+    );
+    let report = repo.json(&["audit", pid, "1", "--to", "2"]);
+    assert_eq!(report["conservative_losses"], 2);
+    assert_eq!(report["unassessable"], 2);
+    assert_eq!(report["observed_differences"], 0);
+    assert!(report["first_difference"].is_null());
+    assert!(!report["first_error"].is_null());
+}
+
+#[test]
+fn separate_pinned_sampler_and_fresh_filesystem_state() {
+    let repo = TestRepo::new();
+    fs::write(
+        repo.root.join("sampler.py"),
+        "import sys\nprint(int(sys.stdin.readline(),16) % 3)\n",
+    )
+    .unwrap();
+    repo.cli(&["commit", "-m", "sampler", "sampler.py"], None);
+    let script = "from pathlib import Path\nimport sys\nx=int(sys.stdin.readline())\nx=abs(x)\nx=abs(x)\np=Path('counter'); print(x, p.exists()); p.write_text('written')\n";
+    let plan = repo.make_plan(
+        Some(script),
+        Some(json!({ "sampler": ["python3", "sampler.py"] })),
+    );
+    let pid = plan["evidence_id"].as_str().unwrap();
+    let seed = format!("{}02", "00".repeat(15));
+    let replay: Value =
+        serde_json::from_slice(&repo.cli(&["replay", pid, "1", &seed], None)).unwrap();
+    assert_eq!(replay["original"]["preview"], "2 False\n");
+    assert_eq!(replay["candidate"]["preview"], "2 False\n");
+    assert!(!repo.root.join("counter").exists());
+}
+
+#[test]
+fn multi_file_revision_edit_resolves_a_single_coupled_intervention() {
+    let repo = TestRepo::new();
+    let original = "from pathlib import Path\nprint(Path('value').read_text().strip())\n";
+    fs::write(repo.root.join("run.py"), original).unwrap();
+    fs::write(repo.root.join("value"), "7\n").unwrap();
+    repo.cli(&["commit", "-m", "baseline", "run.py", "value"], None);
+    repo.cli(&["branch", "alternative"], None);
+    fs::write(repo.root.join("run.py"), "print(7)\n").unwrap();
+    repo.cli(
+        &[
+            "commit",
+            "--branch",
+            "alternative",
+            "-m",
+            "inline",
+            "--remove",
+            "value",
+            "run.py",
+        ],
+        None,
+    );
+    let config = json!({
+        "runner": ["python3", "run.py"],
+        "revision_edits": [{
+            "name": "inline constant file",
+            "revision": "alternative",
+            "paths": ["run.py", "value"],
+        }],
+        "discovery_seeds": ["0".repeat(32)],
+    });
+    fs::write(
+        repo.root.join("contract.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    repo.cli(&["commit", "-m", "paired contract", "contract.json"], None);
+
+    let plan = repo.json(&["plan", "main", "contract.json"]);
+    let pid = plan["evidence_id"].as_str().unwrap();
+    let edit = &plan["edits"][0];
+    assert_eq!(repo.json(&["profile", pid])["edits"][0]["paired_risk"], "0");
+    assert_eq!(
+        repo.cli(&["proposal", pid, "1", "--path", "run.py"], None),
+        b"print(7)\n"
+    );
+    let multi_prop: Value =
+        serde_json::from_slice(&repo.cli(&["proposal", pid, "1"], None)).unwrap();
+    assert_eq!(multi_prop["changes"].as_array().unwrap().len(), 2);
+    repo.cli(
+        &["export", edit["candidate_tree"].as_str().unwrap(), "alt"],
+        None,
+    );
+    assert!(!repo.root.join("alt/value").exists());
+    assert_eq!(
+        String::from_utf8(repo.cli(&["show", "main", "run.py"], None)).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn real_two_language_example() {
+    if which_executable("node").is_none() {
+        return;
+    }
+    let repo = TestRepo::new();
+    for name in ["main.py", "policy.js", "contract.json"] {
+        fs::copy(
+            project_dir().join("examples/polyglot").join(name),
+            repo.root.join(name),
+        )
+        .unwrap();
+    }
+    repo.cli(
+        &["commit", "-m", "polyglot", "main.py", "policy.js", "contract.json"],
+        None,
+    );
+    let plan = repo.json(&["plan", "main", "contract.json"]);
+    assert_eq!(plan["per_candidate_alpha"], "1/40");
+    let prof = repo.json(&["profile", plan["evidence_id"].as_str().unwrap()]);
+    let edits = prof["edits"].as_array().unwrap();
+    assert_eq!(edits[0]["bytes_saved"], 21);
+    assert_eq!(edits[1]["bytes_saved"], 10);
+    assert_eq!(edits[0]["case_then_code"]["code_energy"], "0");
+    assert_eq!(edits[1]["case_then_code"]["code_energy"], "1/2");
+    assert_eq!(edits[1]["marginal_independent"], true);
+    assert_eq!(edits[1]["first_difference"]["original"]["preview"], "1,0");
+    assert_eq!(edits[1]["first_difference"]["candidate"]["preview"], "1,1");
+}
+
+#[test]
+fn foreign_site_table_and_source_binding() {
+    let repo = TestRepo::new();
+    for name in ["routing.c", "traces.json"] {
+        fs::copy(
+            project_dir().join("examples/sites").join(name),
+            repo.root.join(name),
+        )
+        .unwrap();
+    }
+    repo.cli(&["commit", "-m", "C traces", "routing.c", "traces.json"], None);
+    let result = repo.json(&["filtration", "main", "traces.json"]);
+    let sites = result["sites"].as_array().unwrap();
+    for site in sites {
+        let span = format!("{}:{}", site["start"], site["end"]);
+        let num = repo.cli(&["number", "main", "routing.c", "--span", &span], None);
+        assert_eq!(
+            String::from_utf8(num).unwrap().trim(),
+            site["fragment_number"].as_str().unwrap()
+        );
+    }
+    assert_eq!(
+        sites
+            .iter()
+            .map(|s| s["ordered_increment"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["0", "1/2"]
+    );
+    assert_eq!(
+        sites
+            .iter()
+            .map(|s| s["given_other_sites"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["1/2", "1/2"]
+    );
+
+    let c_file = repo.root.join("routing.c");
+    if which_executable("cc").is_some() {
+        let driver = repo.root.join("driver.c");
+        fs::write(
+            &driver,
+            "#include <stdio.h>\nint route(int,int);\nint main(void){for(int a=0;a<2;a++)for(int b=0;b<2;b++)printf(\"%d\",route(a,b));}\n",
+        )
+        .unwrap();
+        let exe = repo.root.join("routing");
+        let st = Command::new("cc")
+            .args([c_file.to_str().unwrap(), driver.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let observed = String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap();
+        let traces: Value =
+            serde_json::from_slice(&fs::read(repo.root.join("traces.json")).unwrap()).unwrap();
+        let expected: String = traces["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["outcome"].to_string())
+            .collect();
+        assert_eq!(observed, expected);
+    }
+
+    let replaced = fs::read_to_string(&c_file)
+        .unwrap()
+        .replace("left ^ right", "left | right");
+    fs::write(&c_file, replaced).unwrap();
+    repo.cli(&["commit", "-m", "changed", "routing.c"], None);
+    let err = repo.cli_err(&["filtration", "main", "traces.json"]);
+    assert!(err.contains("fingerprint differs"), "{err}");
+}

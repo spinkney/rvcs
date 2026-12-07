@@ -1,0 +1,53 @@
+{
+  "sources": {
+    "routing.c": "d43ffd785ec6896c798fe1bbdaa5f0b2539bfc74d13a586d2c678cb6a80ca804"
+  },
+  "sites": [
+    {
+      "name": "left",
+      "path": "routing.c",
+      "start": 30,
+      "end": 47
+    },
+    {
+      "name": "right",
+      "path": "routing.c",
+      "start": 52,
+      "end": 70
+    }
+  ],
+  "rows": [
+    {
+      "values": [
+        0,
+        0
+      ],
+      "outcome": 0,
+      "count": 1
+    },
+    {
+      "values": [
+        0,
+        1
+      ],
+      "outcome": 1,
+      "count": 1
+    },
+    {
+      "values": [
+        1,
+        0
+      ],
+      "outcome": 1,
+      "count": 1
+    },
+    {
+      "values": [
+        1,
+        1
+      ],
+      "outcome": 0,
+      "count": 1
+    }
+  ]
+}
