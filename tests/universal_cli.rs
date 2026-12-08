@@ -274,6 +274,61 @@ fn failure_counts_as_loss_even_when_both_fail() {
 }
 
 #[test]
+fn registered_mixture_is_frozen_in_the_plan_and_used_by_the_audit() {
+    let repo = TestRepo::new();
+    let plan = repo.make_plan(None, Some(json!({ "mixture": "dyadic" })));
+    assert_eq!(plan["mixture"], "dyadic");
+    let report = repo.json(&[
+        "audit",
+        plan["evidence_id"].as_str().unwrap(),
+        "1",
+        "--to",
+        "8",
+    ]);
+    assert_eq!(report["mixture"], "dyadic");
+
+    let mut expected = rvcs::martingales::RiskTest::with_mixture(
+        rvcs::rational::rat_frac(1, 3),
+        rvcs::rational::rat_frac(1, 5),
+        rvcs::martingales::Mixture::Dyadic,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        expected.update(0).unwrap();
+    }
+    assert_eq!(report["first_crossing"], json!(expected.crossed_at));
+    assert_eq!(
+        report["e_value"].as_str().unwrap(),
+        rvcs::rational::rat_str(&expected.capital())
+    );
+
+    // A contract that names no mixture produces the plan and the report it always did.
+    let plain = TestRepo::new();
+    let plan = plain.make_plan(None, None);
+    assert!(plan.get("mixture").is_none());
+    let report = plain.json(&[
+        "audit",
+        plan["evidence_id"].as_str().unwrap(),
+        "1",
+        "--to",
+        "8",
+    ]);
+    assert!(report.get("mixture").is_none());
+    assert_eq!(report["first_crossing"], 5);
+
+    let invalid = TestRepo::new();
+    fs::write(invalid.root.join("run.py"), "print(1)\nprint(1)\n").unwrap();
+    fs::write(
+        invalid.root.join("audit.json"),
+        r#"{"runner": ["python3", "run.py"], "scan_duplicates": ["run.py"], "mixture": "triadic"}"#,
+    )
+    .unwrap();
+    invalid.cli(&["commit", "-m", "freeze", "run.py", "audit.json"], None);
+    let err = invalid.cli_err(&["plan", "main", "audit.json"]);
+    assert!(err.contains("mixture must be"), "{err}");
+}
+
+#[test]
 fn separate_pinned_sampler_and_fresh_filesystem_state() {
     let repo = TestRepo::new();
     fs::write(

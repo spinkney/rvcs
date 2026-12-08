@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::editplan;
 use crate::error::{Result, RvcsError};
 use crate::json_util::encoded;
-use crate::martingales::{RiskTest, doob_profile};
+use crate::martingales::{Mixture, RiskTest, doob_profile};
 use crate::numbering;
 use crate::rational::parse_fraction;
 use crate::store;
@@ -520,7 +520,11 @@ pub fn audit(
     let edit = selected(plan, idx_usize)?;
     let eps = parse_fraction(plan["epsilon"].as_str().unwrap_or(""))?;
     let alpha = parse_fraction(plan["per_candidate_alpha"].as_str().unwrap_or(""))?;
-    let test = RiskTest::new(eps, alpha)?;
+    let mixture = match plan.get("mixture") {
+        None => Mixture::TwoPoint,
+        Some(value) => Mixture::parse(value.as_str().unwrap_or(""))?,
+    };
+    let test = RiskTest::with_mixture(eps, alpha, mixture)?;
     let target_u64 = target as u64;
 
     struct AuditAccum {
