@@ -1,9 +1,11 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -52,6 +54,22 @@ impl TestRepo {
             String::from_utf8_lossy(&out.stderr)
         );
         out.stdout
+    }
+
+    fn cli_env(&self, args: &[&str], vars: &[(&str, &OsStr)]) -> Value {
+        let out = Command::new(bin_path())
+            .args(args)
+            .envs(vars.iter().copied())
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "rvcs {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
     }
 
     fn cli_err(&self, args: &[&str]) -> String {
@@ -455,4 +473,114 @@ fn foreign_site_table_and_source_binding() {
     repo.cli(&["commit", "-m", "changed", "routing.c"], None);
     let err = repo.cli_err(&["filtration", "main", "traces.json"]);
     assert!(err.contains("fingerprint differs"), "{err}");
+}
+
+#[test]
+fn deadline_covers_output_held_open_after_the_adapter_exits() {
+    let repo = TestRepo::new();
+    // Both versions exit at once and leave a helper attached to standard output for far
+    // longer than the registered deadline.
+    let script = "import subprocess, sys\ntape = sys.stdin.readline()\nsubprocess.Popen(['sleep', '30'])\nsubprocess.Popen(['sleep', '30'])\nprint(tape[:4])\n";
+    let plan = repo.make_plan(Some(script), Some(json!({ "timeout_seconds": 3 })));
+    let pid = plan["evidence_id"].as_str().unwrap();
+
+    let started = Instant::now();
+    let report = repo.json(&["audit", pid, "1", "--to", "1"]);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(25),
+        "two three-second deadlines took {elapsed:?}"
+    );
+    assert_eq!(report["conservative_losses"], 1);
+    assert_eq!(report["unassessable"], 1);
+    for side in ["original", "candidate"] {
+        let message = report["first_error"][side]["adapter_error"]
+            .as_str()
+            .unwrap();
+        assert!(
+            message.contains("timed out") && message.contains("did not end"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn nothing_an_adapter_starts_outlives_its_invocation() {
+    let repo = TestRepo::new();
+    let marker = repo.root.join("late-write");
+    // The helper detaches from the adapter's streams, so each observation completes at once.
+    // Left alone it would write the marker two seconds later.
+    let script = "import subprocess, sys\ntape = sys.stdin.readline()\nsubprocess.Popen(['sh', '-c', 'sleep 2; echo late >> \"$RVCS_TEST_MARKER\"'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nprint(tape[:4])\nprint(tape[:4])\n";
+    let plan = repo.make_plan(Some(script), None);
+    let pid = plan["evidence_id"].as_str().unwrap();
+
+    let replay = repo.cli_env(
+        &["replay", pid, "1", &"0".repeat(32)],
+        &[("RVCS_TEST_MARKER", marker.as_os_str())],
+    );
+    assert_eq!(replay["original"]["preview"], "0000\n0000\n");
+    assert_eq!(replay["candidate"]["preview"], "0000\n");
+
+    thread::sleep(Duration::from_millis(3500));
+    assert!(
+        !marker.exists(),
+        "a process outlived the adapter that started it: {:?}",
+        fs::read_to_string(&marker)
+    );
+}
+
+#[test]
+fn host_tools_start_under_the_name_they_were_found_by() {
+    // `python3` inside a virtual environment is a symbolic link to the base interpreter, and
+    // the interpreter recognizes the environment only from the path it was started through.
+    let outside = tempfile::tempdir().unwrap();
+    let venv = outside.path().join("venv");
+    let created = Command::new("python3")
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output();
+    let link = venv.join("bin").join("python3");
+    if !created.is_ok_and(|out| out.status.success()) || !link.is_symlink() {
+        return;
+    }
+    let search = std::env::join_paths(
+        std::iter::once(venv.join("bin"))
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let vars = [("PATH", search.as_os_str())];
+
+    let repo = TestRepo::new();
+    fs::write(
+        repo.root.join("run.py"),
+        "import sys\nsys.stdin.readline()\ninside = sys.prefix != sys.base_prefix\ninside = sys.prefix != sys.base_prefix\nprint(inside)\n",
+    )
+    .unwrap();
+    let config = json!({
+        "runner": ["python3", "run.py"],
+        "scan_duplicates": ["run.py"],
+    });
+    fs::write(
+        repo.root.join("audit.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    repo.cli(&["commit", "-m", "freeze", "run.py", "audit.json"], None);
+
+    let plan = repo.cli_env(&["plan", "main", "audit.json", "--json"], &vars);
+    // The fingerprint still names the file the link resolves to.
+    let pinned = plan["external_tools"]["python3"]["path"].as_str().unwrap();
+    assert_eq!(PathBuf::from(pinned), fs::canonicalize(&link).unwrap());
+
+    let replay = repo.cli_env(
+        &[
+            "replay",
+            plan["evidence_id"].as_str().unwrap(),
+            "1",
+            &"0".repeat(32),
+        ],
+        &vars,
+    );
+    assert_eq!(replay["status"], "agree");
+    assert_eq!(replay["original"]["preview"], "True\n");
 }
