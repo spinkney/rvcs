@@ -1,6 +1,134 @@
 # rvcs
 
-A local version-control prototype for asking which parts of a program determine its observable behavior. A revision can carry reversible Gödel numbers for source, conditional independence measurements for instrumented code sites, and an anytime-valid audit for a specific shorter implementation. A separate symbolic backend verifies pure Boolean Python rewrites on their full input domain.
+A local version-control and behavioral-evidence store for asking which parts of a program determine its observable output. A revision can carry reversible Gödel numbers for source, conditional independence measurements for instrumented code sites, and a two-sided anytime-valid audit for candidate simplifications. A separate symbolic backend verifies pure multi-function Python modules returning `bool`, `int`, or `str` literals across their full Boolean input domain.
+
+## What it is for
+
+`rvcs` sits alongside an existing Git repository as a verification and simplification harness, connecting empirical site tracing, exact decision-diagram proofs, and sequential statistical testing in one loop:
+
+- **Locating redundant internal computations before editing.** `trace python` and `trace compile` resolve named code snippets or line numbers to SHA-256-pinned byte spans and aggregate observed runs into a finite trace law. `filtration` measures each site's conditional Doob energy given the remaining sites; zero last-reveal energy identifies branches or intermediate values that carry no additional information about the outcome on that workload.
+- **Proving equivalence and flag retirement for Python rule modules.** Routing, authorization, and feature-flag policies often factor logic across helpers and return action strings or integer status codes. `analyze` and `diff --function` inline non-recursive helpers in the same file, represent each return literal by its guard decision diagram, test all $2^d$ Boolean flag combinations without running Python, produce a concrete counterexample input whenever two commits disagree, and compute the exact minimum Bayes error $1-E_X[\max_y P(Y=y\mid X)]$ of dropping a flag under Bernoulli weights or a logged call histogram.
+- **Gating automated or multi-language code simplifications.** For compiled or arbitrary-language repositories where exhaustive symbolic verification is unavailable, `import-git` snapshots `main` and any number of candidate refactor branches into `.rvcs/store.db`. `plan` freezes all $K$ candidates under a family error budget $\alpha$, fingerprints the host toolchain, and optionally declares a once-per-tree `build` command. `audit --until-decided --jobs M` evaluates pre-committed seeds in parallel copy-on-write sandboxes, stopping broken edits early on the rejecting boundary ($p>\varepsilon$) and certifying surviving edits on the accepting boundary ($p<\varepsilon$). `proposal --patch` emits a unified diff ready for `git apply`.
+
+Its boundaries follow directly from those two models. `.rvcs/store.db` is a local evidence database with whole-file merges and no network transport, rather than a Git hosting replacement. Sequential audits certify risk relative to the registered input sampler and observer, so behaviors outside the sampler's support are invisible to black-box trials. Symbolic verification covers loop-free, side-effect-free Python over Boolean entry parameters (up to 128 inputs and 50,000 diagram nodes).
+
+## End-to-end Git workflow
+
+The script below creates a small Git repository with a baseline routing policy and two candidate simplification branches (`cand-valid` and `cand-buggy`), imports them into a separate `audit-store` directory so the Git working tree stays clean during inspection, runs all three checks, and applies the certified patch back to Git. It requires `rvcs`, `git`, and `python3` on `PATH`.
+
+```sh
+mkdir git-demo
+cd git-demo
+git init -b main
+git config user.email "demo@example.com"
+git config user.name "Demo"
+
+cat > router.py <<'EOF'
+def xor_mask(bit: bool, mask: bool) -> bool:
+    return bit ^ mask
+
+
+def route(urgent: bool, vip: bool, signed: bool, noise: bool) -> str:
+    masked_u = xor_mask(urgent, mask=noise)
+    masked_v = xor_mask(vip, mask=noise)
+    same_tier = masked_u == masked_v
+    audit_crumb = urgent ^ noise
+    if not signed:
+        return "hold"
+    if urgent and vip:
+        return "expedite"
+    if same_tier and audit_crumb:
+        return "standard"
+    return "standard"
+EOF
+
+cat > run.py <<'EOF'
+import sys
+from router import route
+
+bits = int(sys.stdin.readline(), 16)
+print(route(bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8)))
+EOF
+
+git add router.py run.py
+git commit -m "Baseline router"
+
+git checkout -b cand-valid
+cat > router.py <<'EOF'
+def route(urgent: bool, vip: bool, signed: bool, noise: bool) -> str:
+    if not signed:
+        return "hold"
+    return "expedite" if (urgent and vip) else "standard"
+EOF
+git commit -am "Remove dead masking and helper"
+
+git checkout main
+git checkout -b cand-buggy
+cat > router.py <<'EOF'
+def route(urgent: bool, vip: bool, signed: bool, noise: bool) -> str:
+    if not signed:
+        return "hold"
+    return "expedite" if (urgent or vip) else "standard"
+EOF
+git commit -am "Over-broad expedite rule"
+git checkout main
+cd ..
+
+mkdir audit-store
+cd audit-store
+rvcs init
+rvcs import-git main --repo ../git-demo
+rvcs branch cand-valid main
+rvcs import-git cand-valid --branch cand-valid --repo ../git-demo
+rvcs branch cand-buggy main
+rvcs import-git cand-buggy --branch cand-buggy --repo ../git-demo
+
+# 1. Trace internal sites and measure conditional Doob energies
+cat > trace_spec.json <<'EOF'
+{
+  "function": "router.py::route",
+  "boolean_domain": true,
+  "sites": [
+    { "name": "signed_guard", "path": "router.py", "match": "not signed" },
+    { "name": "vip_gate", "path": "router.py", "match": "urgent and vip" },
+    { "name": "same_tier", "path": "router.py", "line": 8 },
+    { "name": "audit_crumb", "path": "router.py", "line": 9 }
+  ]
+}
+EOF
+rvcs trace python main trace_spec.json -o traces.json
+rvcs commit -m "Pin trace table" traces.json
+rvcs filtration main traces.json
+
+# 2. Prove exact equivalence and witness the broken branch symbolically
+rvcs analyze main router.py::route
+rvcs diff main cand-valid --function router.py::route
+rvcs diff main cand-buggy --function router.py::route
+
+# 3. Run the black-box sequential audit across both candidates with early stopping
+cat > contract.json <<'EOF'
+{
+  "runner": ["python3", "run.py"],
+  "epsilon": "1/10",
+  "alpha": "1/20",
+  "mixture": "dyadic",
+  "revision_edits": [
+    { "name": "cand-valid", "revision": "cand-valid", "paths": ["router.py"] },
+    { "name": "cand-buggy", "revision": "cand-buggy", "paths": ["router.py"] }
+  ]
+}
+EOF
+rvcs commit -m "Register simplification contract" contract.json
+plan=$(rvcs plan main contract.json --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence_id"])')
+rvcs audit "$plan" 1 --to 200 --until-decided
+rvcs audit "$plan" 2 --to 200 --until-decided
+
+# 4. Apply the certified candidate back onto the Git working tree
+rvcs proposal "$plan" 1 --patch | git -C ../git-demo apply
+git -C ../git-demo diff router.py
+```
+
+In step 1, `filtration` reports `Residual variance 0` after `signed_guard` and `vip_gate`; both `same_tier` and `audit_crumb` score `0` ordered energy and `0` energy given all other sites despite varying across the workload (`overlap mass` `7/8` and `1`). In step 2, `analyze` marks `noise` removable across all 16 Boolean assignments and shrinks the body from 41 syntax nodes to 15; `diff --function` proves `cand-valid` equivalent on every assignment and catches `cand-buggy` changing `"standard"` to `"expedite"` on probability mass `1/4` (witness `{"noise": false, "signed": true, "urgent": false, "vip": true}`). In step 3, `audit --until-decided` certifies `cand-valid` as `"risk below tolerance under the registered law"` at trial 41 and halts `cand-buggy` early as `"risk above tolerance under the registered law"` with a replayable witness seed. Step 4 applies the `cand-valid` diff cleanly onto `../git-demo`.
 
 ## Run the language-independent audit
 
