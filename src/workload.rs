@@ -8,7 +8,7 @@ use crate::diagram::{Diagram, NodeRef};
 use crate::error::{Result, RvcsError};
 use crate::json_util::StrictJson;
 use crate::rational::{Rat, rat_frac, rat_int, rat_str};
-use crate::semantics::identifier;
+use crate::semantics::{Atom, identifier, is_python_identifier};
 
 fn metrics_json(covariance: &Rat, variance: &Rat, pivot: &Rat, risk: &Rat) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
@@ -129,6 +129,108 @@ impl InputLaw {
             }
         }
     }
+
+    pub fn measure_categorical(
+        &mut self,
+        d: &Diagram,
+        cases: &[(Atom, NodeRef)],
+        level: usize,
+        lo_cases: &[(Atom, NodeRef)],
+        hi_cases: &[(Atom, NodeRef)],
+        changed: NodeRef,
+    ) -> serde_json::Map<String, Value> {
+        let (marginal_indep, variance, pivot, risk) = match self {
+            Self::Product { weights, .. } => {
+                let p = weights[level].clone();
+                let one = Rat::one();
+                let one_minus_p = &one - &p;
+                let pivot = self.mass(d, changed);
+                let variance = &p * &one_minus_p * &pivot;
+                let min_p = if p <= one_minus_p { p.clone() } else { one_minus_p.clone() };
+                let risk = min_p * &pivot;
+
+                let degenerate = p.is_zero() || p == one;
+                let mut indep = true;
+                if !degenerate {
+                    let lo_map: HashMap<&Atom, NodeRef> =
+                        lo_cases.iter().map(|(a, r)| (a, *r)).collect();
+                    let hi_map: HashMap<&Atom, NodeRef> =
+                        hi_cases.iter().map(|(a, r)| (a, *r)).collect();
+                    for (atom, _) in cases {
+                        let lo_r = lo_map.get(atom).copied().unwrap_or(0);
+                        let hi_r = hi_map.get(atom).copied().unwrap_or(0);
+                        if self.mass(d, lo_r) != self.mass(d, hi_r) {
+                            indep = false;
+                            break;
+                        }
+                    }
+                }
+                (indep, variance, pivot, risk)
+            }
+            Self::Joint { rows, total, .. } => {
+                let mut by_context: HashMap<String, HashMap<usize, BigInt>> = HashMap::new();
+                let mut count_z = BigInt::zero();
+                let mut count_y = vec![BigInt::zero(); cases.len()];
+                let mut count_yz = vec![BigInt::zero(); cases.len()];
+
+                for (bits_str, bits_vec, count) in rows.iter() {
+                    let y_idx = cases
+                        .iter()
+                        .position(|(_, guard)| d.evaluate_bits(*guard, bits_vec))
+                        .unwrap_or(0);
+                    let mut context = String::with_capacity(bits_str.len().saturating_sub(1));
+                    context.push_str(&bits_str[..level]);
+                    context.push_str(&bits_str[level + 1..]);
+                    *by_context
+                        .entry(context)
+                        .or_default()
+                        .entry(y_idx)
+                        .or_default() += count;
+
+                    count_y[y_idx] += count;
+                    if bits_vec[level] {
+                        count_z += count;
+                        count_yz[y_idx] += count;
+                    }
+                }
+
+                let total_cloned = total.clone();
+                let indep = (0..cases.len())
+                    .all(|idx| &count_yz[idx] * &total_cloned == &count_y[idx] * &count_z);
+
+                let mut sq_norm_sum = Rat::zero();
+                let mut max_sum = BigInt::zero();
+                for dist in by_context.values() {
+                    let ctx_mass: BigInt = dist.values().sum();
+                    let sq_sum: BigInt = dist.values().map(|c| c * c).sum();
+                    let best: BigInt = dist.values().cloned().max().unwrap_or_default();
+                    sq_norm_sum += rat_frac(sq_sum, &ctx_mass);
+                    max_sum += best;
+                }
+
+                // 1/2 * (1 - E_X[sum_y P(Y=y|X)^2]), identical to E[Var(Y|X)] for binary Y.
+                let variance = (rat_int(total_cloned.clone()) - sq_norm_sum)
+                    / rat_int(BigInt::from(2u8) * &total_cloned);
+                let risk = rat_frac(&total_cloned - max_sum, total_cloned);
+                let pivot = self.mass(d, changed);
+                (indep, variance, pivot, risk)
+            }
+        };
+
+        let mut m = serde_json::Map::new();
+        m.insert("marginal_independent".to_string(), json!(marginal_indep));
+        m.insert(
+            "conditionally_independent".to_string(),
+            json!(variance.is_zero()),
+        );
+        m.insert(
+            "expected_conditional_variance".to_string(),
+            json!(rat_str(&variance)),
+        );
+        m.insert("pivot_probability".to_string(), json!(rat_str(&pivot)));
+        m.insert("best_error_without_input".to_string(), json!(rat_str(&risk)));
+        m
+    }
 }
 
 pub fn input_law(
@@ -185,7 +287,7 @@ fn build_product_law(
     })
 }
 
-fn bigint_to_json_int(n: &BigInt) -> Value {
+pub fn bigint_to_json_int(n: &BigInt) -> Value {
     if let Ok(u) = u64::try_from(n) {
         json!(u)
     } else if let Ok(i) = i64::try_from(n) {
@@ -207,7 +309,10 @@ fn build_joint_law(diagram: &Diagram, workload: &StrictJson) -> Result<InputLaw>
                 && arr
                     .iter()
                     .zip(&diagram.names)
-                    .all(|(v, expected)| v.as_str().is_some_and(|s| identifier(s) == *expected))
+                    .all(|(v, expected)| {
+                        v.as_str()
+                            .is_some_and(|s| is_python_identifier(s) && identifier(s) == *expected)
+                    })
         });
     if !inputs_ok {
         return Err(RvcsError::msg(

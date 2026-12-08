@@ -123,13 +123,18 @@ pub struct RiskTest {
     pub wealth: Vec<BigInt>,
     factors: Vec<(Rat, Rat)>,
     shares: BigInt,
+    pub rejection_wealth: Vec<BigInt>,
+    rejection_factors: Vec<(Rat, Rat)>,
+    rejection_shares: BigInt,
     pub n: u64,
     pub losses: u64,
     pub crossed_at: Option<u64>,
+    pub rejected_at: Option<u64>,
 }
 
 impl RiskTest {
     pub const SCALE: u64 = 1u64 << 48;
+    pub const REJECT_DYADIC_DEPTH: u32 = 32;
 
     pub fn new(epsilon: Rat, alpha: Rat) -> Result<Self> {
         Self::with_mixture(epsilon, alpha, Mixture::TwoPoint)
@@ -152,6 +157,24 @@ impl RiskTest {
             wealth.push(&scale * &share);
             shares += share;
         }
+
+        let mut rejection_wealth =
+            Vec::with_capacity((Self::REJECT_DYADIC_DEPTH as usize) + 1);
+        let mut rejection_factors =
+            Vec::with_capacity((Self::REJECT_DYADIC_DEPTH as usize) + 1);
+        let mut rejection_shares = BigInt::zero();
+        let excess_gap = &one - &epsilon;
+        for k in 0..=Self::REJECT_DYADIC_DEPTH {
+            let two_pow_k = BigInt::one() << k;
+            let agree_factor = &one - rat_frac(1, &two_pow_k);
+            let loss_factor = &one + &excess_gap / (&epsilon * rat_int(&two_pow_k));
+            let halvings = (Self::REJECT_DYADIC_DEPTH - k).saturating_sub(1);
+            let share = BigInt::one() << halvings;
+            rejection_factors.push((agree_factor, loss_factor));
+            rejection_wealth.push(&scale * &share);
+            rejection_shares += share;
+        }
+
         Ok(Self {
             epsilon,
             alpha,
@@ -159,9 +182,13 @@ impl RiskTest {
             wealth,
             factors,
             shares,
+            rejection_wealth,
+            rejection_factors,
+            rejection_shares,
             n: 0,
             losses: 0,
             crossed_at: None,
+            rejected_at: None,
         })
     }
 
@@ -170,13 +197,26 @@ impl RiskTest {
         rat_frac(total, BigInt::from(Self::SCALE) * &self.shares)
     }
 
+    pub fn rejection_capital(&self) -> Rat {
+        let total: BigInt = self.rejection_wealth.iter().sum();
+        rat_frac(total, BigInt::from(Self::SCALE) * &self.rejection_shares)
+    }
+
+    pub fn decided_at(&self) -> Option<u64> {
+        self.crossed_at.or(self.rejected_at)
+    }
+
+    pub fn is_accept_capital_dead(&self) -> bool {
+        self.crossed_at.is_none() && self.wealth.iter().all(Zero::is_zero)
+    }
+
     pub fn update(&mut self, loss: u8) -> Result<()> {
         if loss > 1 {
             return Err(RvcsError::msg("loss must be binary"));
         }
         self.n += 1;
         self.losses += u64::from(loss);
-        if self.crossed_at.is_some() {
+        if self.decided_at().is_some() {
             return Ok(());
         }
         for (j, choices) in self.factors.iter().enumerate() {
@@ -184,8 +224,15 @@ impl RiskTest {
             let prod = &self.wealth[j] * factor.numer();
             self.wealth[j] = prod.div_floor(factor.denom());
         }
+        for (j, choices) in self.rejection_factors.iter().enumerate() {
+            let factor = if loss == 0 { &choices.0 } else { &choices.1 };
+            let prod = &self.rejection_wealth[j] * factor.numer();
+            self.rejection_wealth[j] = prod.div_floor(factor.denom());
+        }
         if self.capital() * &self.alpha >= Rat::one() {
             self.crossed_at = Some(self.n);
+        } else if self.rejection_capital() * &self.alpha >= Rat::one() {
+            self.rejected_at = Some(self.n);
         }
         Ok(())
     }
@@ -194,6 +241,8 @@ impl RiskTest {
         let threshold = Rat::one() / &self.alpha;
         let decision = if self.crossed_at.is_some() {
             "risk below tolerance under the registered law"
+        } else if self.rejected_at.is_some() {
+            "risk above tolerance under the registered law"
         } else {
             "inconclusive"
         };
@@ -203,8 +252,10 @@ impl RiskTest {
             "epsilon": rat_str(&self.epsilon),
             "per_candidate_alpha": rat_str(&self.alpha),
             "e_value": rat_str(&self.capital()),
+            "rejection_e_value": rat_str(&self.rejection_capital()),
             "threshold": rat_str(&threshold),
             "first_crossing": self.crossed_at,
+            "first_rejection": self.rejected_at,
             "decision": decision,
         });
         // The default keeps the report it has always had.

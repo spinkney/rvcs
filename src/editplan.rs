@@ -114,6 +114,17 @@ pub fn check_tools<'a, I>(names: I, tree: &TreeMap) -> Result<Value>
 where
     I: IntoIterator<Item = &'a str>,
 {
+    check_tools_with_build(names, tree, false)
+}
+
+pub fn check_tools_with_build<'a, I>(
+    names: I,
+    tree: &TreeMap,
+    allow_built_artifacts: bool,
+) -> Result<Value>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     let unique: BTreeSet<&str> = names.into_iter().collect();
     let mut result = serde_json::Map::new();
     for name in unique {
@@ -125,6 +136,15 @@ where
                         name.to_string(),
                         json!({
                             "source": "tree",
+                            "path": key,
+                        }),
+                    );
+                }
+                None if allow_built_artifacts => {
+                    result.insert(
+                        name.to_string(),
+                        json!({
+                            "source": "build",
                             "path": key,
                         }),
                     );
@@ -475,6 +495,7 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         .ok_or_else(|| RvcsError::msg("expected an audit contract object"))?;
 
     let allowed: HashSet<&str> = [
+        "build",
         "runner",
         "sampler",
         "track_tools",
@@ -514,6 +535,11 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         }
     }
 
+    let build = if let Some(b_val) = config.get("build") {
+        Some(parse_command(Some(b_val))?)
+    } else {
+        None
+    };
     let runner = parse_command(config.get("runner"))?;
     let sampler = if let Some(s_val) = config.get("sampler") {
         Some(parse_command(Some(s_val))?)
@@ -521,12 +547,24 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         None
     };
 
+    if let Some(ref b) = build {
+        // The build command itself runs before any artifact exists, so it must resolve now.
+        check_tools(std::iter::once(b[0].as_str()), &tree)?;
+    }
+
     let mut tools = vec![runner[0].clone()];
+    if let Some(ref b) = build {
+        tools.push(b[0].clone());
+    }
     if let Some(ref s) = sampler {
         tools.push(s[0].clone());
     }
     tools.extend(parse_strings(config.get("track_tools"), "track_tools")?);
-    let fingerprints = check_tools(tools.iter().map(String::as_str), &tree)?;
+    let fingerprints = check_tools_with_build(
+        tools.iter().map(String::as_str),
+        &tree,
+        build.is_some(),
+    )?;
 
     let seeds = parse_strings(config.get("discovery_seeds"), "discovery_seeds")?;
     if seeds.iter().any(|seed| !store::is_hex_range(seed, 32, 32)) {
@@ -644,6 +682,9 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
             "workload": workload,
             "environment": environment,
         });
+        if let Some(b) = build {
+            plan["build"] = json!(b);
+        }
         // A plan without this field uses the two-point mixture, so existing plans and
         // contracts keep their IDs and their audit streams.
         if mixture != Mixture::TwoPoint {

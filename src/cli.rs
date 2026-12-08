@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,9 @@ use serde_json::{Value, json};
 use crate::error::{Result, RvcsError};
 use crate::json_util::{StrictJson, parse_strict_json, pretty_ascii, write_python_json_str};
 use crate::rational::{Rat, parse_fraction};
-use crate::{editplan, experiments, filtration, numbering, semantics, store};
+use crate::{
+    editplan, experiments, filtration, git_bridge, numbering, semantics, store, trace_build,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -51,6 +54,22 @@ pub enum Commands {
         #[arg(long = "remove", value_name = "PATH")]
         remove: Vec<String>,
         files: Vec<String>,
+    },
+
+    /// import a Git commit snapshot into an rvcs branch
+    ImportGit {
+        #[arg(default_value = "HEAD")]
+        git_rev: String,
+        #[arg(long = "branch", default_value = "main")]
+        branch: String,
+        #[arg(short = 'm', long = "message")]
+        message: Option<String>,
+        /// path to the source Git repository (defaults to the current directory)
+        #[arg(long = "repo", value_name = "DIR")]
+        repo: Option<PathBuf>,
+        /// omit symbolic links and submodules instead of failing
+        #[arg(long = "skip-unsupported")]
+        skip_unsupported: bool,
     },
 
     /// create a branch at a revision
@@ -151,6 +170,9 @@ pub enum Commands {
     /// measure Doob increments on the registered discovery cases
     Profile {
         plan: String,
+        /// maximum parallel worker threads
+        #[arg(long = "jobs", value_name = "N")]
+        jobs: Option<usize>,
         #[arg(long = "json")]
         json: bool,
     },
@@ -163,6 +185,12 @@ pub enum Commands {
         json: bool,
     },
 
+    /// build a SHA-256-pinned filtration trace table from site anchors or Python execution
+    Trace {
+        #[command(subcommand)]
+        action: TraceCommands,
+    },
+
     /// continue a pre-registered martingale audit on fresh paired inputs
     Audit {
         plan: String,
@@ -170,6 +198,12 @@ pub enum Commands {
         index: i64,
         #[arg(long = "to", required = true, value_name = "TOTAL_TRIALS", allow_hyphen_values = true)]
         to: i64,
+        /// stop as soon as either acceptance or rejection crosses its threshold
+        #[arg(long = "until-decided")]
+        until_decided: bool,
+        /// maximum parallel worker threads
+        #[arg(long = "jobs", value_name = "N")]
+        jobs: Option<usize>,
         #[arg(long = "json")]
         json: bool,
     },
@@ -182,7 +216,7 @@ pub enum Commands {
         seed: String,
     },
 
-    /// write the complete candidate file to stdout
+    /// write the complete candidate file or a unified diff to stdout
     Proposal {
         plan: String,
         #[arg(value_name = "EDIT", allow_hyphen_values = true)]
@@ -190,6 +224,35 @@ pub enum Commands {
         /// print a selected file for a multi-file edit
         #[arg(long = "path")]
         path: Option<String>,
+        /// emit a Git-compatible unified diff relative to the baseline tree
+        #[arg(long = "patch")]
+        patch: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TraceCommands {
+    /// resolve site anchors against a committed revision and aggregate raw observations
+    Compile {
+        revision: String,
+        #[arg(value_name = "SPEC_JSON")]
+        spec: String,
+        /// external JSONL or JSON array of observations
+        #[arg(long = "observations", value_name = "PATH")]
+        observations: Option<PathBuf>,
+        /// write the trace table to a file instead of stdout
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+
+    /// instrument and run a committed Python function or driver to produce a trace table
+    Python {
+        revision: String,
+        #[arg(value_name = "SPEC_JSON")]
+        spec: String,
+        /// write the trace table to a file instead of stdout
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -276,8 +339,18 @@ fn format_witness_map(obj: &serde_json::Map<String, Value>) -> String {
     out
 }
 
-fn py_bool(b: bool) -> &'static str {
-    if b { "True" } else { "False" }
+fn py_return_val(v: &Value) -> String {
+    match v {
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let mut out = String::new();
+            write_python_json_str(&mut out, s);
+            out
+        }
+        other => other.to_string(),
+    }
 }
 
 pub fn display_report(report: &Value, oid: &str, as_json: bool) -> Result<()> {
@@ -350,16 +423,17 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) -> Result<()> {
             report["name"].as_str().unwrap_or(""),
             report["decision"].as_str().unwrap_or(""),
         );
-        let crossing = match &report["first_crossing"] {
-            Value::Null => "None".to_string(),
-            other => other.to_string(),
+        let boundary = match (&report["first_crossing"], report.get("first_rejection")) {
+            (Value::Null, Some(rej)) if !rej.is_null() => format!("first rejection {rej}"),
+            (Value::Null, _) => "first crossing None".to_string(),
+            (other, _) => format!("first crossing {other}"),
         };
         outln!(
-            "{} trials, {} observed differences, {} unassessable, first crossing {}",
+            "{} trials, {} observed differences, {} unassessable, {}",
             report["trials"].as_u64().unwrap_or(0),
             report["observed_differences"].as_u64().unwrap_or(0),
             report["unassessable"].as_u64().unwrap_or(0),
-            crossing,
+            boundary,
         );
         if let Some(seed) = report
             .get("first_difference")
@@ -437,11 +511,56 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) -> Result<()> {
         }
         outln!(
             "Return  {} -> {}",
-            py_bool(example["old_return"].as_bool().unwrap_or(false)),
-            py_bool(example["new_return"].as_bool().unwrap_or(false)),
+            py_return_val(&example["old_return"]),
+            py_return_val(&example["new_return"]),
         );
     }
     outln!("Evidence  {oid}");
+    Ok(())
+}
+
+fn read_spec_or_committed(
+    db: &Connection,
+    revision: &str,
+    cwd: &Path,
+    spec: &str,
+) -> Result<Vec<u8>> {
+    if spec == "-" {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    let disk = if Path::new(spec).is_absolute() {
+        PathBuf::from(spec)
+    } else {
+        cwd.join(spec)
+    };
+    if disk.is_file() {
+        return Ok(fs::read(disk)?);
+    }
+    let rev = store::resolve(db, revision)?;
+    let key = store::path_key(spec)?;
+    let (_, data) = store::read_file(db, &rev, &key)?;
+    Ok(data)
+}
+
+fn emit_trace_table(cwd: &Path, output: Option<PathBuf>, table: &Value) -> Result<()> {
+    let rendered = pretty_ascii(table);
+    if let Some(out_p) = output {
+        let dest = if out_p.is_absolute() {
+            out_p
+        } else {
+            cwd.join(out_p)
+        };
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(dest, format!("{rendered}\n"))?;
+    } else {
+        outln!("{rendered}");
+    }
     Ok(())
 }
 
@@ -485,6 +604,30 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             outln!(
                 "{}",
                 store::commit_files(db, root, &branch, &message, &files, &remove)?
+            );
+        }
+        Commands::ImportGit {
+            git_rev,
+            branch,
+            message,
+            repo,
+            skip_unsupported,
+        } => {
+            let git_dir = match repo {
+                Some(p) if p.is_absolute() => p,
+                Some(p) => cwd.join(p),
+                None => cwd.to_path_buf(),
+            };
+            outln!(
+                "{}",
+                git_bridge::import_revision(
+                    db,
+                    &git_dir,
+                    &git_rev,
+                    &branch,
+                    message.as_deref(),
+                    skip_unsupported,
+                )?
             );
         }
         Commands::Branch { name, revision } => {
@@ -665,6 +808,35 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             let (eid, report) = filtration::from_revision(db, &revision, &table)?;
             display_report(&report, &eid, json)?;
         }
+        Commands::Trace { action } => match action {
+            TraceCommands::Compile {
+                revision,
+                spec,
+                observations,
+                output,
+            } => {
+                let spec_bytes = read_spec_or_committed(db, &revision, cwd, &spec)?;
+                let obs_bytes = match observations {
+                    Some(p) => {
+                        let resolved = if p.is_absolute() { p } else { cwd.join(p) };
+                        Some(fs::read(resolved)?)
+                    }
+                    None => None,
+                };
+                let table =
+                    trace_build::compile_trace(db, &revision, &spec_bytes, obs_bytes.as_deref())?;
+                emit_trace_table(cwd, output, &table)?;
+            }
+            TraceCommands::Python {
+                revision,
+                spec,
+                output,
+            } => {
+                let spec_bytes = read_spec_or_committed(db, &revision, cwd, &spec)?;
+                let table = trace_build::trace_python(db, &revision, &spec_bytes, cwd)?;
+                emit_trace_table(cwd, output, &table)?;
+            }
+        },
         Commands::Number {
             reference,
             path,
@@ -689,30 +861,52 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             let (oid, plan) = editplan::register(db, &revision, &contract)?;
             display_report(&plan, &oid, json)?;
         }
-        Commands::Profile { plan: plan_ref, json } => {
+        Commands::Profile {
+            plan: plan_ref,
+            jobs,
+            json,
+        } => {
             let (oid, plan) = editplan::load(db, &plan_ref)?;
-            let (eid, report) = experiments::profile(db, &oid, &plan)?;
+            let worker_count = jobs.unwrap_or_else(experiments::default_jobs);
+            let (eid, report) = experiments::profile_with_jobs(db, &oid, &plan, worker_count)?;
             display_report(&report, &eid, json)?;
         }
         Commands::Audit {
             plan: plan_ref,
             index,
             to,
+            until_decided,
+            jobs,
             json,
         } => {
             let (oid, plan) = editplan::load(db, &plan_ref)?;
-            let (eid, report) = experiments::audit(db, root, &oid, &plan, index, to)?;
+            let opts = experiments::AuditOptions {
+                until_decided,
+                jobs: jobs.unwrap_or_else(experiments::default_jobs),
+            };
+            let (eid, report) =
+                experiments::audit_with_options(db, root, &oid, &plan, index, to, opts)?;
             display_report(&report, &eid, json)?;
         }
         Commands::Proposal {
             plan: plan_ref,
             index,
             path,
+            patch,
         } => {
             let (_, plan) = editplan::load(db, &plan_ref)?;
             let idx = parse_edit_index(&plan, index)?;
             let edit = experiments::selected(&plan, idx)?;
+            let base_tree = plan["base_tree"].as_str().unwrap_or("");
             let cand_tree = edit["candidate_tree"].as_str().unwrap_or("");
+            if patch {
+                let diff_text =
+                    git_bridge::unified_patch(db, base_tree, cand_tree, path.as_deref())?;
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(diff_text.as_bytes())?;
+                stdout.flush()?;
+                return Ok(());
+            }
             let tree = numbering::entries(db, cand_tree)?;
             let chosen_path = path
                 .as_deref()
@@ -748,7 +942,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             let idx = parse_edit_index(&plan, index)?;
             let edit = experiments::selected(&plan, idx)?;
             let tmp = tempfile::tempdir()?;
-            let harness = experiments::Harness::new(db, &plan, tmp.path())?;
+            let harness = experiments::Harness::new_for_arm(db, &plan, tmp.path(), &edit)?;
             let (old, new) = harness.pair(&edit, &seed)?;
             let (status, _) = experiments::verdict(&seed, &old, &new);
             let out = json!({

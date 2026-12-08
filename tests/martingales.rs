@@ -235,6 +235,40 @@ fn martingale_inequality_and_optional_stopping_by_path_enumeration() {
     let crossing_prob = visit(&dyadic, 0, 0, &eps);
     assert!(crossing_prob > rat_int(0));
     assert!(crossing_prob <= alpha);
+
+    // Dual enumeration for the rejecting supermartingale under an adversarial acceptable
+    // process (conditional loss probability <= epsilon at every step).
+    fn visit_reject(state: &RiskTest, depth: usize, last: u8, eps: &Rat) -> Rat {
+        assert!(!(state.crossed_at.is_some() && state.rejected_at.is_some()));
+        if state.rejected_at.is_some() {
+            return rat_int(1);
+        }
+        if depth == 9 {
+            return rat_int(0);
+        }
+        let risk = if last == 1 {
+            eps.clone()
+        } else {
+            eps / rat_int(2)
+        };
+        let mut lo = state.clone();
+        let mut hi = state.clone();
+        lo.update(0).unwrap();
+        hi.update(1).unwrap();
+        let one = rat_int(1);
+        let expected = (&one - &risk) * lo.rejection_capital() + &risk * hi.rejection_capital();
+        assert!(expected <= state.rejection_capital());
+        (&one - &risk) * visit_reject(&lo, depth + 1, 0, eps)
+            + &risk * visit_reject(&hi, depth + 1, 1, eps)
+    }
+
+    for mixture in [Mixture::TwoPoint, Mixture::Dyadic] {
+        let initial = RiskTest::with_mixture(eps.clone(), alpha.clone(), mixture).unwrap();
+        assert_eq!(initial.rejection_capital(), rat_int(1));
+        let reject_prob = visit_reject(&initial, 0, 1, &eps);
+        assert!(reject_prob > rat_int(0));
+        assert!(reject_prob <= alpha);
+    }
 }
 
 #[test]
@@ -304,4 +338,44 @@ fn mixture_survives_some_disagreements_and_stops() {
         with_one.update(0).unwrap();
     }
     assert!(with_one.crossed_at.is_some());
+}
+
+#[test]
+fn rejection_process_certifies_excessive_risk_across_scales() {
+    let eps = parse_fraction("1/10").unwrap();
+    let alpha = parse_fraction("1/40").unwrap();
+
+    // Two consecutive losses at epsilon = 1/10 push the q = 1 component (half share) to 50 >= 40.
+    let mut broken = RiskTest::new(eps.clone(), alpha.clone()).unwrap();
+    broken.update(1).unwrap();
+    assert_eq!(broken.decided_at(), None);
+    broken.update(1).unwrap();
+    assert_eq!(broken.rejected_at, Some(2));
+    assert_eq!(broken.crossed_at, None);
+    let rep = broken.report();
+    assert_eq!(
+        rep["decision"],
+        "risk above tolerance under the registered law"
+    );
+    assert_eq!(rep["first_rejection"], 2);
+
+    // Once rejected, even a long run of agreements cannot flip the decision to accepted.
+    let frozen_reject = broken.rejection_capital();
+    let frozen_accept = broken.capital();
+    for _ in 0..200 {
+        broken.update(0).unwrap();
+    }
+    assert_eq!(broken.rejected_at, Some(2));
+    assert_eq!(broken.crossed_at, None);
+    assert_eq!(broken.rejection_capital(), frozen_reject);
+    assert_eq!(broken.capital(), frozen_accept);
+
+    // Moderate excess risk (3 losses in every 20 trials = 0.15 > 0.10) crosses rejection.
+    let mut moderate = RiskTest::with_mixture(eps, alpha, Mixture::Dyadic).unwrap();
+    for trial in 1..=2500u64 {
+        let loss = u8::from(trial % 20 == 5 || trial % 20 == 12 || trial % 20 == 19);
+        moderate.update(loss).unwrap();
+    }
+    assert!(moderate.rejected_at.is_some());
+    assert_eq!(moderate.crossed_at, None);
 }

@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 use std::fmt::Write;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write as IoWrite};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -97,6 +100,103 @@ pub fn describe(value: &Observation) -> Value {
     Value::Object(map)
 }
 
+pub fn default_jobs() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AuditOptions {
+    pub until_decided: bool,
+    pub jobs: usize,
+}
+
+impl Default for AuditOptions {
+    fn default() -> Self {
+        Self {
+            until_decided: false,
+            jobs: default_jobs(),
+        }
+    }
+}
+
+fn run_parallel<T, R, F>(items: &[T], jobs: usize, f: F) -> Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R> + Sync,
+{
+    let workers = jobs.max(1).min(items.len().max(1));
+    if workers <= 1 || items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut slots: Vec<Option<Result<R>>> = (0..items.len()).map(|_| None).collect();
+    let collected: Vec<Vec<(usize, Result<R>)>> = thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let res = f(&items[idx]);
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| vec![])
+            })
+            .collect()
+    });
+    for batch in collected {
+        for (idx, res) in batch {
+            slots[idx] = Some(res);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|opt| opt.unwrap_or_else(|| Err(RvcsError::msg("worker thread panicked"))))
+        .collect()
+}
+
+fn copy_file_cow(src_path: &Path, dst_path: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(src_f), Ok(dst_f)) = (
+            fs::File::open(src_path),
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst_path),
+        ) {
+            let rc = unsafe {
+                libc::ioctl(dst_f.as_raw_fd(), libc::FICLONE as _, src_f.as_raw_fd())
+            };
+            if rc != 0 {
+                let mut reader = src_f;
+                let mut writer = dst_f;
+                std::io::copy(&mut reader, &mut writer)?;
+            }
+            let perms = fs::metadata(src_path)?.permissions();
+            fs::set_permissions(dst_path, perms)?;
+            return Ok(());
+        }
+    }
+    fs::copy(src_path, dst_path)?;
+    let perms = fs::metadata(src_path)?.permissions();
+    fs::set_permissions(dst_path, perms)?;
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
     for entry in fs::read_dir(src)? {
@@ -107,12 +207,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if file_type.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
-            fs::copy(&src_path, &dst_path)?;
-            let perms = fs::metadata(&src_path)?.permissions();
-            fs::set_permissions(&dst_path, perms)?;
+            copy_file_cow(&src_path, &dst_path)?;
         }
     }
     Ok(())
+}
+
+fn clone_tree_dir(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn clonefile(
+                src: *const libc::c_char,
+                dst: *const libc::c_char,
+                flags: u32,
+            ) -> libc::c_int;
+        }
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                return Ok(());
+            }
+        }
+    }
+    copy_dir_recursive(src, dst)
 }
 
 /// Read a child stream to its end on a separate thread. The thread is never joined: a
@@ -160,18 +280,51 @@ fn leader_has_exited(pid: libc::pid_t) -> std::io::Result<bool> {
     }
 }
 
+enum PreparedTree {
+    Ready(PathBuf),
+    BuildFailed(Observation),
+}
+
 pub struct Harness<'a> {
-    db: &'a Connection,
     plan: &'a Value,
     directory: PathBuf,
-    original: PathBuf,
-    alternatives: HashMap<String, Value>,
+    prepared: HashMap<String, PreparedTree>,
     invoked: HashMap<String, PathBuf>,
     timeout: Duration,
 }
 
 impl<'a> Harness<'a> {
-    pub fn new(db: &'a Connection, plan: &'a Value, directory: &Path) -> Result<Self> {
+    pub fn new(db: &Connection, plan: &'a Value, directory: &Path) -> Result<Self> {
+        let mut requested = Vec::new();
+        if let Some(edits) = plan.get("edits").and_then(|v| v.as_array()) {
+            for edit in edits {
+                if let Some(ct) = edit.get("candidate_tree").and_then(|v| v.as_str()) {
+                    requested.push(ct.to_string());
+                }
+            }
+        }
+        Self::build_for_trees(db, plan, directory, &requested)
+    }
+
+    pub fn new_for_arm(
+        db: &Connection,
+        plan: &'a Value,
+        directory: &Path,
+        edit: &Value,
+    ) -> Result<Self> {
+        let mut requested = Vec::new();
+        if let Some(ct) = edit.get("candidate_tree").and_then(|v| v.as_str()) {
+            requested.push(ct.to_string());
+        }
+        Self::build_for_trees(db, plan, directory, &requested)
+    }
+
+    fn build_for_trees(
+        db: &Connection,
+        plan: &'a Value,
+        directory: &Path,
+        candidate_trees: &[String],
+    ) -> Result<Self> {
         let base_tree_id = plan["base_tree"]
             .as_str()
             .ok_or_else(|| RvcsError::msg("invalid base_tree in plan"))?;
@@ -182,7 +335,12 @@ impl<'a> Harness<'a> {
         let recorded_obj = recorded
             .as_object()
             .ok_or_else(|| RvcsError::msg("invalid external_tools in plan"))?;
-        let actual = editplan::check_tools(recorded_obj.keys().map(String::as_str), &tree)?;
+        let has_build = plan.get("build").is_some_and(|v| !v.is_null());
+        let actual = editplan::check_tools_with_build(
+            recorded_obj.keys().map(String::as_str),
+            &tree,
+            has_build,
+        )?;
         if &actual != recorded {
             return Err(RvcsError::msg(
                 "registered executable fingerprint changed; register the new environment separately",
@@ -202,9 +360,6 @@ impl<'a> Harness<'a> {
             }
         }
 
-        let original = directory.join("original");
-        store::write_tree(db, &tree, &original)?;
-
         let mut alternatives = HashMap::new();
         if let Some(edits) = plan.get("edits").and_then(|v| v.as_array()) {
             for edit in edits {
@@ -218,23 +373,78 @@ impl<'a> Harness<'a> {
             .and_then(|v| v.as_u64())
             .unwrap_or(30);
 
-        Ok(Self {
-            db,
+        let mut harness = Self {
             plan,
             directory: directory.to_path_buf(),
-            original,
-            alternatives,
+            prepared: HashMap::new(),
             invoked,
             timeout: Duration::from_secs(timeout_secs),
-        })
+        };
+
+        let clean_base = directory.join("clean-base");
+        store::write_tree(db, &tree, &clean_base)?;
+
+        let build_argv: Option<Vec<String>> = plan
+            .get("build")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            });
+
+        let mut seen = HashSet::new();
+        let mut to_prepare = Vec::with_capacity(1 + candidate_trees.len());
+        if seen.insert(base_tree_id.to_string()) {
+            to_prepare.push(base_tree_id.to_string());
+        }
+        for ct in candidate_trees {
+            if seen.insert(ct.clone()) {
+                to_prepare.push(ct.clone());
+            }
+        }
+
+        for (slot, tid) in to_prepare.into_iter().enumerate() {
+            let stage = directory.join(format!("stage-{slot}"));
+            if tid == base_tree_id {
+                clone_tree_dir(&clean_base, &stage)?;
+            } else if let Some(edit) = alternatives.get(&tid) {
+                if edit.get("changes").is_some() {
+                    let entries = numbering::entries(db, &tid)?;
+                    store::write_tree(db, &entries, &stage)?;
+                } else {
+                    clone_tree_dir(&clean_base, &stage)?;
+                    let edit_path = edit["path"].as_str().unwrap_or("");
+                    let new_blob = edit["new_blob"].as_str().unwrap_or("");
+                    fs::write(stage.join(edit_path), store::get(db, new_blob, "blob")?)?;
+                }
+            } else {
+                let entries = numbering::entries(db, &tid)?;
+                store::write_tree(db, &entries, &stage)?;
+            }
+
+            let prepared_entry = if let Some(ref b_argv) = build_argv {
+                let obs = harness.run_in_dir(&stage, b_argv, &[])?;
+                if let Some(err) = obs.error {
+                    PreparedTree::BuildFailed(Observation::err(format!("build failed: {err}")))
+                } else {
+                    PreparedTree::Ready(stage)
+                }
+            } else {
+                PreparedTree::Ready(stage)
+            };
+            harness.prepared.insert(tid, prepared_entry);
+        }
+
+        Ok(harness)
     }
 
-    pub fn invoke(&self, tree_id: &str, argv: &[String], input_data: &[u8]) -> Result<Observation> {
-        let tool_info = &self.plan["external_tools"][&argv[0]];
+    fn resolve_program(&self, argv0: &str) -> Result<PathBuf> {
+        let tool_info = &self.plan["external_tools"][argv0];
         let source_kind = tool_info["source"].as_str().unwrap_or("host");
-        let tool_path = tool_info["path"].as_str().unwrap_or(&argv[0]);
-        let program = if source_kind == "host" {
-            if let Some(found) = self.invoked.get(&argv[0]) {
+        let tool_path = tool_info["path"].as_str().unwrap_or(argv0);
+        if source_kind == "host" {
+            if let Some(found) = self.invoked.get(argv0) {
                 if fs::canonicalize(found)
                     .ok()
                     .is_none_or(|resolved| resolved.to_string_lossy() != tool_path)
@@ -243,34 +453,36 @@ impl<'a> Harness<'a> {
                         "registered executable fingerprint changed; register the new environment separately",
                     ));
                 }
-                found.clone()
+                Ok(found.clone())
             } else {
-                PathBuf::from(tool_path)
+                Ok(PathBuf::from(tool_path))
             }
         } else {
-            PathBuf::from(format!("./{tool_path}"))
-        };
+            Ok(PathBuf::from(format!("./{tool_path}")))
+        }
+    }
 
+    pub fn invoke(&self, tree_id: &str, argv: &[String], input_data: &[u8]) -> Result<Observation> {
+        let stage = match self.prepared.get(tree_id) {
+            Some(PreparedTree::BuildFailed(obs)) => return Ok(obs.clone()),
+            Some(PreparedTree::Ready(path)) => path,
+            None => {
+                return Err(RvcsError::msg(format!(
+                    "unprepared tree in harness: {tree_id}"
+                )));
+            }
+        };
         let scratch = tempfile::Builder::new().tempdir_in(&self.directory)?;
         let work = scratch.path().join("repo");
-        let edit_opt = self.alternatives.get(tree_id);
-        if let Some(edit) = edit_opt {
-            if edit.get("changes").is_some() {
-                let entries = numbering::entries(self.db, tree_id)?;
-                store::write_tree(self.db, &entries, &work)?;
-            } else {
-                copy_dir_recursive(&self.original, &work)?;
-                let edit_path = edit["path"].as_str().unwrap_or("");
-                let new_blob = edit["new_blob"].as_str().unwrap_or("");
-                fs::write(work.join(edit_path), store::get(self.db, new_blob, "blob")?)?;
-            }
-        } else {
-            copy_dir_recursive(&self.original, &work)?;
-        }
+        clone_tree_dir(stage, &work)?;
+        self.run_in_dir(&work, argv, input_data)
+    }
 
+    fn run_in_dir(&self, work: &Path, argv: &[String], input_data: &[u8]) -> Result<Observation> {
+        let program = self.resolve_program(&argv[0])?;
         let mut cmd = Command::new(&program);
         cmd.args(&argv[1..])
-            .current_dir(&work)
+            .current_dir(work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -336,16 +548,16 @@ impl<'a> Harness<'a> {
             thread::sleep(Duration::from_millis(2));
         };
 
-        if let Some(e) = wait_error {
-            return Ok(Observation::err(format!("adapter wait failed: {e}")));
-        }
         // The adapter is still running or not yet reaped, so the group ID is still its own.
         // Killing the group stops an adapter that timed out and removes whatever a finished
-        // one left running in its session, so one invocation cannot disturb the next.
+        // one left running in its process group, so one invocation cannot disturb the next.
         unsafe {
             let _ = libc::killpg(pid, libc::SIGKILL);
         }
         let status = child.wait();
+        if let Some(e) = wait_error {
+            return Ok(Observation::err(format!("adapter wait failed: {e}")));
+        }
         if !complete {
             return Ok(Observation::err(if exited {
                 "adapter timed out: it exited but its output did not end \
@@ -439,6 +651,18 @@ pub fn selected(plan: &Value, index: usize) -> Result<Value> {
 }
 
 pub fn profile(db: &Connection, oid: &str, plan: &Value) -> Result<(String, Value)> {
+    profile_with_jobs(db, oid, plan, default_jobs())
+}
+
+pub fn profile_with_jobs(
+    db: &Connection,
+    oid: &str,
+    plan: &Value,
+    jobs: usize,
+) -> Result<(String, Value)> {
+    if jobs < 1 {
+        return Err(RvcsError::msg("jobs must be a positive integer"));
+    }
     let seeds_arr = plan
         .get("discovery_seeds")
         .and_then(|v| v.as_array())
@@ -459,24 +683,19 @@ pub fn profile(db: &Connection, oid: &str, plan: &Value) -> Result<(String, Valu
     {
         let tmp = tempfile::tempdir()?;
         let harness = Harness::new(db, plan, tmp.path())?;
-        let mut cases = Vec::with_capacity(seeds.len());
-        for seed in &seeds {
-            cases.push(harness.input(seed)?);
-        }
-        let mut baseline = Vec::with_capacity(cases.len());
-        for case in &cases {
-            baseline.push(harness.output(base_tree, case)?);
-        }
+        let cases = run_parallel(&seeds, jobs, |seed| harness.input(seed))?;
+        let baseline = run_parallel(&cases, jobs, |case| harness.output(base_tree, case))?;
 
         for edit in edits {
             let cand_tree = edit["candidate_tree"].as_str().unwrap_or("");
+            let cand_outputs =
+                run_parallel(&cases, jobs, |case| harness.output(cand_tree, case))?;
             let mut pairs = Vec::new();
             let mut failures = Vec::new();
             let mut first_witness: Option<Value> = None;
 
-            for ((seed, case), old) in seeds.iter().zip(cases.iter()).zip(baseline.iter()) {
-                let new = harness.output(cand_tree, case)?;
-                let (status, witness) = verdict(seed, old, &new);
+            for ((seed, old), new) in seeds.iter().zip(baseline.iter()).zip(cand_outputs.iter()) {
+                let (status, witness) = verdict(seed, old, new);
                 if status == "unassessable" {
                     failures.push(witness.unwrap());
                 } else {
@@ -598,8 +817,31 @@ pub fn audit(
     index: i64,
     target: i64,
 ) -> Result<(String, Value)> {
+    audit_with_options(
+        db,
+        root,
+        oid,
+        plan,
+        index,
+        target,
+        AuditOptions::default(),
+    )
+}
+
+pub fn audit_with_options(
+    db: &Connection,
+    root: &Path,
+    oid: &str,
+    plan: &Value,
+    index: i64,
+    target: i64,
+    opts: AuditOptions,
+) -> Result<(String, Value)> {
     if target < 0 {
         return Err(RvcsError::msg("trial target must be nonnegative"));
+    }
+    if opts.jobs < 1 {
+        return Err(RvcsError::msg("jobs must be a positive integer"));
     }
     let idx_usize = usize::try_from(index)
         .ok()
@@ -654,7 +896,7 @@ pub fn audit(
         first_diff: None,
         first_err: None,
     };
-    let mut pending: Option<String> = None;
+    let mut pending: VecDeque<(i64, String)> = VecDeque::new();
 
     let _lock = StreamLock::acquire(root, oid, idx_usize)?;
     let tmp = tempfile::tempdir()?;
@@ -674,14 +916,20 @@ pub fn audit(
 
         for row in rows {
             let (t, seed, status_opt, detail_opt) = row?;
-            if t != (acc.test.n as i64) + 1 || pending.is_some() {
+            let expected_t = (acc.test.n as i64) + (pending.len() as i64) + 1;
+            if t != expected_t {
                 return Err(RvcsError::msg(
                     "audit stream has a gap or a nonterminal pending trial",
                 ));
             }
             match status_opt {
-                None => pending = Some(seed),
+                None => pending.push_back((t, seed)),
                 Some(st) => {
+                    if !pending.is_empty() {
+                        return Err(RvcsError::msg(
+                            "audit stream has a gap or a nonterminal pending trial",
+                        ));
+                    }
                     let detail_val = match detail_opt {
                         Some(bytes) => Some(
                             serde_json::from_slice(&bytes)
@@ -695,45 +943,75 @@ pub fn audit(
         }
     }
 
-    let harness_opt = if acc.test.n < target_u64 || pending.is_some() {
-        Some(Harness::new(db, plan, tmp.path())?)
+    let want_more = |acc: &AuditAccum, pending: &VecDeque<(i64, String)>| -> bool {
+        !pending.is_empty()
+            || (acc.test.n < target_u64 && !(opts.until_decided && acc.test.decided_at().is_some()))
+    };
+
+    let harness_opt = if want_more(&acc, &pending) {
+        Some(Harness::new_for_arm(db, plan, tmp.path(), &edit)?)
     } else {
         None
     };
 
-    while acc.test.n < target_u64 || pending.is_some() {
-        let t = (acc.test.n as i64) + 1;
-        let seed = match pending.take() {
-            Some(s) => s,
-            None => {
-                let fresh = random_seed_hex()?;
-                store::with_transaction(db, true, || {
+    let mut ramp: usize = 1;
+    while want_more(&acc, &pending) {
+        let batch: Vec<(i64, String)> = if !pending.is_empty() {
+            pending.drain(..).collect()
+        } else {
+            let remaining = (target_u64 - acc.test.n) as usize;
+            let count = if opts.until_decided {
+                let c = ramp.min(opts.jobs).min(remaining).max(1);
+                ramp = (ramp * 2).min(opts.jobs.max(1));
+                c
+            } else {
+                (opts.jobs * 2).min(remaining).max(1)
+            };
+            let start_t = (acc.test.n as i64) + 1;
+            let mut reserved = Vec::with_capacity(count);
+            for offset in 0..count {
+                reserved.push((start_t + (offset as i64), random_seed_hex()?));
+            }
+            store::with_transaction(db, true, || {
+                for (t, seed) in &reserved {
                     db.execute(
                         "INSERT INTO edit_trials (plan,arm,t,seed) VALUES (?1,?2,?3,?4)",
-                        params![oid, index, t, fresh],
+                        params![oid, index, t, seed],
                     )?;
-                    Ok(())
-                })?;
-                fresh
-            }
+                }
+                Ok(())
+            })?;
+            reserved
         };
+
         let harness = harness_opt.as_ref().unwrap();
-        let (old, new) = harness.pair(&edit, &seed)?;
-        let (status, detail) = verdict(&seed, &old, &new);
-        let detail_bytes = detail.as_ref().map(encoded);
+        let outcomes = run_parallel(&batch, opts.jobs, |(_, seed)| harness.pair(&edit, seed))?;
+
+        let mut verdicts = Vec::with_capacity(batch.len());
+        for ((t, seed), (old, new)) in batch.into_iter().zip(outcomes) {
+            let (status, detail) = verdict(&seed, &old, &new);
+            verdicts.push((t, status, detail));
+        }
+
         store::with_transaction(db, true, || {
-            let updated = db.execute(
-                "UPDATE edit_trials SET status=?1,detail=?2 WHERE plan=?3 AND arm=?4 AND t=?5 AND status IS NULL",
-                params![status, detail_bytes, oid, index, t],
-            )?;
-            if updated != 1 {
-                return Err(RvcsError::msg(
-                    "reserved trial no longer matches the audit stream",
-                ));
+            for (t, status, detail) in &verdicts {
+                let detail_bytes = detail.as_ref().map(encoded);
+                let updated = db.execute(
+                    "UPDATE edit_trials SET status=?1,detail=?2 WHERE plan=?3 AND arm=?4 AND t=?5 AND status IS NULL",
+                    params![status, detail_bytes, oid, index, t],
+                )?;
+                if updated != 1 {
+                    return Err(RvcsError::msg(
+                        "reserved trial no longer matches the audit stream",
+                    ));
+                }
             }
             Ok(())
         })?;
-        acc.observe(status, detail)?;
+
+        for (_, status, detail) in verdicts {
+            acc.observe(status, detail)?;
+        }
     }
 
     let revision = plan["revision"].as_str().unwrap_or("").to_string();

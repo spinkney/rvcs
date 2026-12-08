@@ -443,10 +443,12 @@ fn zero_arguments_and_constant() {
 
 #[test]
 fn unsupported_code_and_interface_changes() {
-    let sources: [&[u8]; 10] = [
+    let sources: [&[u8]; 12] = [
         b"def f(a): print(a); return a",
         b"def f(a): return outer(a)",
-        b"def f(a): return 1",
+        b"def f(a): return 1.5",
+        b"def f(a) -> bool: return 1",
+        b"def f(a): return 1 if a else 'one'",
         b"def f(a):\n    if a:\n        return True",
         b"def f(a): return a\nf = None",
         b"def f(a): return a\ndef f(b): return b",
@@ -568,4 +570,217 @@ fn identifiers_are_compared_in_nfkc_form_as_python_does() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn intra_module_helper_calls_and_recursion_rejection() {
+    let none = BTreeMap::new();
+    let module = br#"
+def xor_pair(x: bool, y: bool) -> bool:
+    # Local variable `mask` shares its name with the caller's parameter `mask`.
+    mask = x ^ y
+    return mask
+
+def tier(vip: bool, signed: bool) -> str:
+    if vip and signed:
+        return "gold"
+    if signed:
+        return "standard"
+    return "guest"
+
+def allow_fast_lane(left: bool, right: bool, mask: bool) -> bool:
+    encoded_l = xor_pair(left, y=mask)
+    encoded_r = xor_pair(y=mask, x=right)
+    same = encoded_l == encoded_r
+    return tier(vip=same, signed=True) == "gold"
+"#;
+
+    let report = analyze(module, "allow_fast_lane", &none, None).unwrap();
+    assert_eq!(report["model"], "rvcs/boolean-return/v1");
+    assert_eq!(report["output_true_probability"], "1/2");
+    let inputs = report["inputs"].as_array().unwrap();
+    assert!(!inputs[0]["removable_from_body"].as_bool().unwrap());
+    assert!(!inputs[1]["removable_from_body"].as_bool().unwrap());
+    assert!(inputs[2]["removable_from_body"].as_bool().unwrap());
+    assert_eq!(
+        report["rewrite"]["return_statement"].as_str().unwrap(),
+        "return left == right"
+    );
+
+    // A rewrite that calls an essential helper directly is also verified.
+    let keep_helper = br#"
+def decide(flag: bool) -> str:
+    return "go" if flag else "stop"
+
+def entry(flag: bool, unused: bool) -> str:
+    redundant = unused ^ unused
+    if redundant:
+        return "never"
+    out = decide(flag)
+    return out
+"#;
+    let helper_rep = analyze(keep_helper, "entry", &none, None).unwrap();
+    assert_eq!(
+        helper_rep["rewrite"]["return_statement"].as_str().unwrap(),
+        "return decide(flag)"
+    );
+
+    // Direct and mutual recursion are rejected.
+    let direct = b"def f(a):\n    return f(not a)\n";
+    assert!(
+        analyze(direct, "f", &none, None)
+            .unwrap_err()
+            .to_string()
+            .contains("recursive")
+    );
+    let mutual = b"def g(x):\n    return f(x)\ndef f(a):\n    return g(not a)\n";
+    assert!(
+        analyze(mutual, "f", &none, None)
+            .unwrap_err()
+            .to_string()
+            .contains("recursive")
+    );
+}
+
+#[test]
+fn categorical_string_and_integer_returns_match_truth_table_bayes_error() {
+    let labels = ["deny", "review", "allow"];
+    let points: Vec<[bool; 3]> = (0..8)
+        .map(|i| [(i & 4) != 0, (i & 2) != 0, (i & 1) != 0])
+        .collect();
+
+    // 3-valued policy over 3 inputs:
+    // if a and b -> "allow"
+    // elif a or c -> "review"
+    // else -> "deny"
+    let source = br#"
+def route(a: bool, b: bool, c: bool) -> str:
+    if a and b:
+        return "allow"
+    if a or c:
+        return "review"
+    return "deny"
+"#;
+
+    let mut weights = BTreeMap::new();
+    weights.insert("a".to_string(), rat_frac(1, 3));
+    weights.insert("b".to_string(), rat_frac(1, 4));
+    weights.insert("c".to_string(), rat_frac(2, 5));
+
+    let report = analyze(source, "route", &weights, None).unwrap();
+    assert_eq!(report["model"], "rvcs/categorical-return/v1");
+    assert_eq!(report["observation"], "string return");
+
+    let truth: Vec<usize> = points
+        .iter()
+        .map(|&[a, b, c]| {
+            if a && b {
+                2
+            } else if a || c {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+
+    let pw = [rat_frac(1, 3), rat_frac(1, 4), rat_frac(2, 5)];
+    let one = rat_int(1);
+    let masses: Vec<Rat> = points
+        .iter()
+        .map(|pt| {
+            pt.iter()
+                .zip(&pw)
+                .map(|(&bit, p)| if bit { p.clone() } else { &one - p })
+                .fold(rat_int(1), |acc, v| acc * v)
+        })
+        .collect();
+
+    for (y_idx, &label) in labels.iter().enumerate() {
+        let expected_mass: Rat = (0..8)
+            .filter(|&idx| truth[idx] == y_idx)
+            .map(|idx| masses[idx].clone())
+            .fold(rat_int(0), |acc, m| acc + m);
+        assert_eq!(
+            parse_fraction(report["output_distribution"][label].as_str().unwrap()).unwrap(),
+            expected_mass
+        );
+    }
+
+    // Check correlated joint workload Bayes error 1 - E_X[max_y P(Y=y|X)] against brute-force
+    // search over all 3^4 = 81 2-input categorical predictors.
+    let frequencies = [5i64, 3, 2, 1, 4, 0, 6, 2];
+    let total: i64 = frequencies.iter().sum();
+    let wl_json = serde_json::json!({
+        "inputs": ["a", "b", "c"],
+        "counts": {
+            "000": 5, "001": 3, "010": 2, "011": 1,
+            "100": 4, "101": 0, "110": 6, "111": 2
+        }
+    });
+    let wl = parse_strict_json(&serde_json::to_vec(&wl_json).unwrap(), "dup").unwrap();
+    let joint_rep = analyze(source, "route", &BTreeMap::new(), Some(&wl)).unwrap();
+    let groups = [[false, false], [false, true], [true, false], [true, true]];
+
+    for (i, row) in joint_rep["inputs"].as_array().unwrap().iter().enumerate() {
+        let contexts: Vec<[bool; 2]> = points
+            .iter()
+            .map(|bits| {
+                let mut ctx = [false; 2];
+                let mut k = 0;
+                for pos in 0..3 {
+                    if pos != i {
+                        ctx[k] = bits[pos];
+                        k += 1;
+                    }
+                }
+                ctx
+            })
+            .collect();
+
+        let mut min_err = i64::MAX;
+        for mut pred_code in 0..81usize {
+            let mut pred_for_ctx = [0usize; 4];
+            for slot in &mut pred_for_ctx {
+                *slot = pred_code % 3;
+                pred_code /= 3;
+            }
+            let mut err = 0i64;
+            for j in 0..8 {
+                let g_idx = groups.iter().position(|g| g == &contexts[j]).unwrap();
+                if pred_for_ctx[g_idx] != truth[j] {
+                    err += frequencies[j];
+                }
+            }
+            min_err = min_err.min(err);
+        }
+        assert_eq!(
+            parse_fraction(row["best_error_without_input"].as_str().unwrap()).unwrap(),
+            rat_frac(min_err, total)
+        );
+    }
+
+    // Integer codes, negative literals, simplification, and revision comparison.
+    let old_int = b"def code(a: bool, b: bool) -> int:\n    t = -1 if a else -1\n    return 200 if b else t\n";
+    let int_rep = analyze(old_int, "code", &BTreeMap::new(), None).unwrap();
+    assert_eq!(int_rep["observation"], "integer return");
+    assert!(int_rep["inputs"][0]["removable_from_body"].as_bool().unwrap());
+    assert_eq!(
+        int_rep["rewrite"]["return_statement"].as_str().unwrap(),
+        "return 200 if b else -1"
+    );
+
+    let new_int = b"def code(a: bool, b: bool) -> int:\n    return 200 if (a or b) else -1\n";
+    let diff = compare(old_int, new_int, "code", &BTreeMap::new(), None).unwrap();
+    assert!(!diff["equivalent"].as_bool().unwrap());
+    assert_eq!(diff["probability_changed"], "1/4");
+    assert_eq!(diff["witness"]["old_return"], -1);
+    assert_eq!(diff["witness"]["new_return"], 200);
+
+    // Changing Boolean True (1) to integer 1 is detected as a distinct observable return.
+    let bool_fn = b"def flag(a): return True";
+    let int_fn = b"def flag(a): return 1";
+    let type_diff = compare(bool_fn, int_fn, "flag", &BTreeMap::new(), None).unwrap();
+    assert!(!type_diff["equivalent"].as_bool().unwrap());
+    assert_eq!(type_diff["probability_changed"], "1");
 }

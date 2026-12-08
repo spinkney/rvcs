@@ -639,3 +639,338 @@ fn host_tools_start_under_the_name_they_were_found_by() {
     assert_eq!(replay["status"], "agree");
     assert_eq!(replay["original"]["preview"], "True\n");
 }
+
+#[test]
+fn until_decided_stops_early_on_acceptance_and_on_rejection() {
+    let repo = TestRepo::new();
+    // Candidate 1 removes the duplicate `x = abs(x)` (behavior preserved).
+    // Candidate 2 removes one of the two bit-flips `y = 1 - y` (flips every output).
+    let script = "import sys\nx = int(sys.stdin.readline(), 16)\nx = abs(x)\nx = abs(x)\ny = x % 2\ny = 1 - y\ny = 1 - y\nprint(y)\n";
+    let plan = repo.make_plan(Some(script), Some(json!({ "epsilon": "1/3", "alpha": "2/5" })));
+    let pid = plan["evidence_id"].as_str().unwrap();
+
+    // Per-candidate alpha is (2/5)/2 = 1/5 (threshold 5).
+    // Candidate 1 crosses acceptance on trial 5 and stops immediately with --until-decided.
+    let acc_rep = repo.json(&["audit", pid, "1", "--to", "500", "--until-decided", "--jobs", "1"]);
+    assert_eq!(acc_rep["trials"], 5);
+    assert_eq!(acc_rep["first_crossing"], 5);
+    assert!(acc_rep["first_rejection"].is_null());
+    assert_eq!(
+        acc_rep["decision"],
+        "risk below tolerance under the registered law"
+    );
+
+    // Without --until-decided, --to 12 still runs to trial 12 while keeping first_crossing = 5.
+    let cont_rep = repo.json(&["audit", pid, "1", "--to", "12", "--jobs", "2"]);
+    assert_eq!(cont_rep["trials"], 12);
+    assert_eq!(cont_rep["first_crossing"], 5);
+
+    // Candidate 2 fails on every seed: q = 1 (half share) reaches 0.5 * 3^3 = 13.5 >= 5 by trial 3.
+    let rej_rep = repo.json(&["audit", pid, "2", "--to", "500", "--until-decided", "--jobs", "1"]);
+    let rej_trials = rej_rep["trials"].as_u64().unwrap();
+    assert!(rej_trials <= 4, "expected rapid rejection, took {rej_trials} trials");
+    assert!(rej_rep["first_crossing"].is_null());
+    assert_eq!(rej_rep["first_rejection"], rej_trials);
+    assert_eq!(
+        rej_rep["decision"],
+        "risk above tolerance under the registered law"
+    );
+
+    let human = String::from_utf8(repo.cli(&["audit", pid, "2", "--to", "0"], None)).unwrap();
+    assert!(human.contains("risk above tolerance"), "{human}");
+    assert!(human.contains("first rejection"), "{human}");
+}
+
+#[test]
+fn build_command_runs_once_per_tree_and_parallel_jobs_recover_pending_batches() {
+    let repo = TestRepo::new();
+    let build_counter = repo.root.join("external-build-count");
+
+    // `build.py` compiles an executable `./app` inside the staged tree and appends one line to
+    // RVCS_BUILD_LOG so we verify it runs once per prepared tree rather than once per trial.
+    let build_py = r##"import os, stat
+log = os.environ.get("RVCS_BUILD_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write("built\n")
+with open("source.txt") as f:
+    lines = [l.strip() for l in f if l.strip()]
+script = "#!/usr/bin/env python3\nimport sys\ns = sys.stdin.readline().strip()\nprint(len(s), " + repr(len(set(lines))) + ")\n"
+with open("app", "w") as f:
+    f.write(script)
+os.chmod("app", 0o755)
+"##;
+    fs::write(repo.root.join("build.py"), build_py).unwrap();
+    fs::write(repo.root.join("source.txt"), "keep\nkeep\n").unwrap();
+    let config = json!({
+        "build": ["python3", "build.py"],
+        "runner": ["./app"],
+        "scan_duplicates": ["source.txt"],
+        "epsilon": "1/3",
+        "alpha": "1/5",
+    });
+    fs::write(
+        repo.root.join("audit.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    repo.cli(
+        &["commit", "-m", "with build", "build.py", "source.txt", "audit.json"],
+        None,
+    );
+
+    let plan = repo.json(&["plan", "main", "audit.json"]);
+    let pid = plan["evidence_id"].as_str().unwrap();
+    assert_eq!(plan["external_tools"]["./app"]["source"], "build");
+
+    // Pre-insert 3 trailing uncommitted trials to simulate an interrupted parallel batch.
+    {
+        let db = Connection::open(repo.root.join(".rvcs/store.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS edit_trials
+             (plan TEXT NOT NULL, arm INTEGER NOT NULL, t INTEGER NOT NULL, seed TEXT NOT NULL,
+              status TEXT CHECK(status IN ('agree','different','unassessable')), detail BLOB,
+              PRIMARY KEY(plan,arm,t));",
+        )
+        .unwrap();
+        for (t, byte) in [(1i64, "11"), (2, "22"), (3, "33")] {
+            db.execute(
+                "INSERT INTO edit_trials(plan,arm,t,seed) VALUES (?1,?2,?3,?4)",
+                params![pid, 1i64, t, byte.repeat(16)],
+            )
+            .unwrap();
+        }
+    }
+
+    let report = repo.cli_env(
+        &["audit", pid, "1", "--to", "16", "--jobs", "4", "--json"],
+        &[("RVCS_BUILD_LOG", build_counter.as_os_str())],
+    );
+    assert_eq!(report["trials"], 16);
+    assert_eq!(report["observed_differences"], 0);
+    assert_eq!(report["unassessable"], 0);
+    assert_eq!(report["first_crossing"], 5);
+
+    // Exactly 2 trees were built (baseline + selected candidate), across 16 paired trials (32 runs).
+    let log_text = fs::read_to_string(&build_counter).unwrap();
+    assert_eq!(log_text.lines().count(), 2, "build log: {log_text}");
+
+    let db = Connection::open(repo.root.join(".rvcs/store.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT t, seed, status FROM edit_trials ORDER BY t")
+        .unwrap();
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 16);
+    assert_eq!(rows[0], (1, "11".repeat(16), "agree".to_string()));
+    assert_eq!(rows[1], (2, "22".repeat(16), "agree".to_string()));
+    assert_eq!(rows[2], (3, "33".repeat(16), "agree".to_string()));
+}
+
+#[test]
+fn import_git_and_proposal_patch_roundtrip_with_git_apply() {
+    if which_executable("git").is_none() {
+        return;
+    }
+    let git_tmp = tempfile::tempdir().unwrap();
+    let git_root = git_tmp.path();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(git_root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    // Baseline tree: executable runner, a file without trailing newline, and an extra helper file.
+    let runner_p = git_root.join("run.py");
+    fs::write(
+        &runner_p,
+        "#!/usr/bin/env python3\nfrom pathlib import Path\nprint(Path('msg.txt').read_text())\n",
+    )
+    .unwrap();
+    fs::set_permissions(&runner_p, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(git_root.join("msg.txt"), "hello-without-newline").unwrap();
+    fs::write(git_root.join("unused.txt"), "redundant bytes to delete\n").unwrap();
+    let contract = json!({
+        "runner": ["./run.py"],
+        "revision_edits": [{
+            "name": "trim unused file and shorten runner",
+            "revision": "slim",
+            "paths": ["run.py", "msg.txt", "unused.txt"]
+        }]
+    });
+    fs::write(
+        git_root.join("contract.json"),
+        serde_json::to_vec(&contract).unwrap(),
+    )
+    .unwrap();
+    run_git(&["add", "run.py", "msg.txt", "unused.txt", "contract.json"]);
+    run_git(&["commit", "-m", "baseline snapshot"]);
+
+    // Candidate git branch `slim`: deletes `unused.txt`, modifies `run.py` and `msg.txt` (still no trailing LF).
+    run_git(&["checkout", "-b", "slim"]);
+    fs::write(&runner_p, "#!/usr/bin/env python3\nprint('hi')\n").unwrap();
+    fs::set_permissions(&runner_p, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(git_root.join("msg.txt"), "hi").unwrap();
+    run_git(&["rm", "unused.txt"]);
+    run_git(&["add", "run.py", "msg.txt"]);
+    run_git(&["commit", "-m", "slim branch"]);
+    run_git(&["checkout", "main"]);
+
+    let repo = TestRepo::new();
+    let git_dir_str = git_root.to_str().unwrap();
+    let base_rev = String::from_utf8(
+        repo.cli(&["import-git", "main", "--repo", git_dir_str], None),
+    )
+    .unwrap();
+    let base_rev = base_rev.trim();
+    // Re-importing the exact same Git tree is idempotent.
+    let base_again = String::from_utf8(
+        repo.cli(&["import-git", "main", "--repo", git_dir_str], None),
+    )
+    .unwrap();
+    assert_eq!(base_again.trim(), base_rev);
+
+    repo.cli(&["branch", "slim", "main"], None);
+    repo.cli(
+        &["import-git", "slim", "--branch", "slim", "--repo", git_dir_str],
+        None,
+    );
+
+    let plan = repo.json(&["plan", "main", "contract.json"]);
+    let pid = plan["evidence_id"].as_str().unwrap();
+    let cand_tree = plan["edits"][0]["candidate_tree"].as_str().unwrap();
+
+    let patch_bytes = repo.cli(&["proposal", pid, "1", "--patch"], None);
+    let patch_path = repo.root.join("candidate.patch");
+    fs::write(&patch_path, &patch_bytes).unwrap();
+
+    // Apply the generated unified diff directly to the baseline Git working tree via `git apply`.
+    run_git(&["apply", patch_path.to_str().unwrap()]);
+
+    let exported = repo.root.join("exported");
+    repo.cli(&["export", cand_tree, "exported"], None);
+
+    assert!(!git_root.join("unused.txt").exists());
+    for rel in ["run.py", "msg.txt", "contract.json"] {
+        assert_eq!(
+            fs::read(git_root.join(rel)).unwrap(),
+            fs::read(exported.join(rel)).unwrap(),
+            "mismatch after git apply on {rel}"
+        );
+    }
+    let mode = fs::metadata(git_root.join("run.py"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o100, 0);
+}
+
+#[test]
+fn trace_compile_and_trace_python_produce_valid_filtration_tables() {
+    // 1. Language-agnostic `trace compile` on examples/sites/routing.c using substring anchors.
+    let repo = TestRepo::new();
+    fs::copy(
+        project_dir().join("examples/sites/routing.c"),
+        repo.root.join("routing.c"),
+    )
+    .unwrap();
+    repo.cli(&["commit", "-m", "routing source", "routing.c"], None);
+
+    let spec = json!({
+        "sites": [
+            { "name": "left", "path": "routing.c", "match": "int left = a & 1;" },
+            { "name": "right", "path": "routing.c", "match": "int right = b & 1;" }
+        ]
+    });
+    fs::write(
+        repo.root.join("spec.json"),
+        serde_json::to_vec(&spec).unwrap(),
+    )
+    .unwrap();
+    // Supply duplicated raw JSONL observations keyed by site name; counts should merge to 2 each.
+    let obs_jsonl = concat!(
+        r#"{"sites":{"left":0,"right":0},"outcome":0}"#, "\n",
+        r#"{"sites":{"left":0,"right":0},"outcome":0}"#, "\n",
+        r#"{"sites":{"left":0,"right":1},"outcome":1,"count":2}"#, "\n",
+        r#"{"sites":{"left":1,"right":0},"outcome":1,"count":2}"#, "\n",
+        r#"{"sites":{"left":1,"right":1},"outcome":0,"count":2}"#, "\n",
+    );
+    fs::write(repo.root.join("obs.jsonl"), obs_jsonl).unwrap();
+
+    repo.cli(
+        &[
+            "trace",
+            "compile",
+            "main",
+            "spec.json",
+            "--observations",
+            "obs.jsonl",
+            "-o",
+            "compiled_traces.json",
+        ],
+        None,
+    );
+    let compiled: Value =
+        serde_json::from_slice(&fs::read(repo.root.join("compiled_traces.json")).unwrap()).unwrap();
+    assert_eq!(compiled["sites"][0]["start"], 30);
+    assert_eq!(compiled["sites"][0]["end"], 47);
+    assert_eq!(compiled["sites"][1]["start"], 52);
+    assert_eq!(compiled["sites"][1]["end"], 70);
+    assert_eq!(compiled["rows"].as_array().unwrap().len(), 4);
+
+    repo.cli(&["commit", "-m", "compiled traces", "compiled_traces.json"], None);
+    let filt = repo.json(&["filtration", "main", "compiled_traces.json"]);
+    assert_eq!(filt["total_frequency"], 8);
+    assert_eq!(filt["sites"][0]["ordered_increment"], "0");
+    assert_eq!(filt["sites"][1]["ordered_increment"], "1/2");
+    assert_eq!(filt["sites"][0]["given_other_sites"], "1/2");
+    assert_eq!(filt["unexplained_after_all_sites"], "0");
+
+    // 2. `trace python` on examples/policy.py::same_bucket across the full Boolean domain.
+    fs::copy(
+        project_dir().join("examples/policy.py"),
+        repo.root.join("policy.py"),
+    )
+    .unwrap();
+    repo.cli(&["commit", "-m", "add policy", "policy.py"], None);
+
+    let py_spec = json!({
+        "function": "policy.py::same_bucket",
+        "boolean_domain": true,
+        "sites": [
+            { "name": "enc_left", "path": "policy.py", "line": 12 },
+            { "name": "enc_right", "path": "policy.py", "line": 13 }
+        ]
+    });
+    fs::write(
+        repo.root.join("py_spec.json"),
+        serde_json::to_vec(&py_spec).unwrap(),
+    )
+    .unwrap();
+    repo.cli(
+        &["trace", "python", "main", "py_spec.json", "-o", "py_traces.json"],
+        None,
+    );
+    repo.cli(&["commit", "-m", "python traces", "py_traces.json"], None);
+
+    let py_filt = repo.json(&["filtration", "main", "py_traces.json"]);
+    assert_eq!(py_filt["total_frequency"], 8);
+    assert_eq!(py_filt["sites"][0]["ordered_increment"], "0");
+    assert_eq!(py_filt["sites"][1]["ordered_increment"], "1/2");
+    assert_eq!(py_filt["unexplained_after_all_sites"], "0");
+}
