@@ -1,7 +1,8 @@
 use std::fs;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 
 use rusqlite::Connection;
@@ -358,4 +359,42 @@ fn corrupt_blob_produces_no_evidence() {
     let err = repo.cli_err(&["analyze", "main", "code.py::f"]);
     assert!(err.contains("corrupt blob"), "{err}");
     assert_eq!(repo.cli(&["reports"]), b"");
+}
+
+/// The writing end of a pipe that nobody reads, as a command sees it once `| head` has exited.
+fn closed_pipe() -> Stdio {
+    let mut ends = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+    unsafe {
+        libc::close(ends[0]);
+        Stdio::from(OwnedFd::from_raw_fd(ends[1]))
+    }
+}
+
+#[test]
+fn closed_output_pipe_ends_a_command_quietly() {
+    let repo = Repo::new();
+    repo.write("file", b"contents\n");
+    repo.cli(&["commit", "-m", "base", "file"]);
+    let before = repo.cli(&["log"]);
+
+    let commands: [&[&str]; 4] = [
+        &["log"],
+        &["status"],
+        &["show", "main", "file"],
+        &["number", "main"],
+    ];
+    for args in commands {
+        let out = Command::new(bin_path())
+            .args(args)
+            .current_dir(&repo.work)
+            .stdout(closed_pipe())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "rvcs {args:?}: {stderr}");
+        assert_eq!(stderr, "", "rvcs {args:?}");
+    }
+    assert_eq!(repo.cli(&["log"]), before);
 }
