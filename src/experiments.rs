@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write as IoWrite};
@@ -167,7 +166,7 @@ pub struct Harness<'a> {
     directory: PathBuf,
     original: PathBuf,
     alternatives: HashMap<String, Value>,
-    invoked: HashMap<String, OsString>,
+    invoked: HashMap<String, PathBuf>,
     timeout: Duration,
 }
 
@@ -190,16 +189,16 @@ impl<'a> Harness<'a> {
             ));
         }
 
-        // The fingerprint pins the file a host tool resolves to. The tool still has to start
-        // under the name it was found by: a virtual environment's interpreter and a multi-call
-        // binary are symbolic links whose behavior depends on argv[0].
+        // The fingerprint pins the file a host tool resolves to. Execute it through the path it
+        // was found at: virtual-environment interpreters (via argv[0], or _NSGetExecutablePath on
+        // macOS framework builds) and multi-call binaries depend on the link path used to start them.
         let mut invoked = HashMap::new();
         for (name, tool) in recorded_obj {
             if tool["source"].as_str() != Some("host") {
                 continue;
             }
             if let Some(found) = editplan::which_executable(name) {
-                invoked.insert(name.clone(), std::path::absolute(found)?.into_os_string());
+                invoked.insert(name.clone(), std::path::absolute(found)?);
             }
         }
 
@@ -235,9 +234,21 @@ impl<'a> Harness<'a> {
         let source_kind = tool_info["source"].as_str().unwrap_or("host");
         let tool_path = tool_info["path"].as_str().unwrap_or(&argv[0]);
         let program = if source_kind == "host" {
-            tool_path.to_string()
+            if let Some(found) = self.invoked.get(&argv[0]) {
+                if fs::canonicalize(found)
+                    .ok()
+                    .is_none_or(|resolved| resolved.to_string_lossy() != tool_path)
+                {
+                    return Err(RvcsError::msg(
+                        "registered executable fingerprint changed; register the new environment separately",
+                    ));
+                }
+                found.clone()
+            } else {
+                PathBuf::from(tool_path)
+            }
         } else {
-            format!("./{tool_path}")
+            PathBuf::from(format!("./{tool_path}"))
         };
 
         let scratch = tempfile::Builder::new().tempdir_in(&self.directory)?;
@@ -258,9 +269,6 @@ impl<'a> Harness<'a> {
         }
 
         let mut cmd = Command::new(&program);
-        if let Some(name) = self.invoked.get(&argv[0]) {
-            cmd.arg0(name);
-        }
         cmd.args(&argv[1..])
             .current_dir(&work)
             .stdin(Stdio::piped())
