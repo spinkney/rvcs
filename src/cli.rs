@@ -200,7 +200,7 @@ fn parse_target(spec: &str) -> Result<(String, String)> {
     if raw_path.is_empty() || !semantics::is_python_identifier(name) {
         return Err(RvcsError::msg("specify a function as PATH::FUNCTION"));
     }
-    Ok((store::path_key(raw_path)?, name.to_string()))
+    Ok((store::path_key(raw_path)?, semantics::identifier(name)))
 }
 
 fn parse_probabilities(items: &[String]) -> Result<BTreeMap<String, Rat>> {
@@ -211,14 +211,15 @@ fn parse_probabilities(items: &[String]) -> Result<BTreeMap<String, Rat>> {
                 "expected a unique INPUT=P specification, got {item:?}"
             )));
         };
-        if !semantics::is_python_identifier(name) || result.contains_key(name) {
+        let key = semantics::identifier(name);
+        if !semantics::is_python_identifier(name) || result.contains_key(&key) {
             return Err(RvcsError::msg(format!(
                 "expected a unique INPUT=P specification, got {item:?}"
             )));
         }
         let frac = parse_fraction(text)
             .map_err(|_| RvcsError::msg(format!("invalid probability {text:?}")))?;
-        result.insert(name.to_string(), frac);
+        result.insert(key, frac);
     }
     Ok(result)
 }

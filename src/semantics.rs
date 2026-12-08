@@ -8,6 +8,7 @@ use rustpython_ast::{
 use rustpython_parser::{Mode, parse};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::diagram::{Diagram, NodeRef};
 use crate::error::{Result, RvcsError};
@@ -24,6 +25,17 @@ pub fn is_python_identifier(s: &str) -> bool {
     };
     (first == '_' || unicode_ident::is_xid_start(first))
         && chars.all(unicode_ident::is_xid_continue)
+}
+
+/// Python compares identifiers in NFKC form (PEP 3131), so `ﬁ` and `fi` name one variable.
+/// The parser returns identifiers as written; every name passes through here before it is
+/// bound, looked up, printed or reported.
+pub fn identifier(raw: &str) -> String {
+    if raw.is_ascii() {
+        raw.to_owned()
+    } else {
+        raw.nfkc().collect()
+    }
 }
 
 fn line_of(source: &str, offset: usize) -> usize {
@@ -144,7 +156,7 @@ fn definition(source: &str, name: &str) -> Result<(Vec<String>, Vec<Stmt>)> {
                 "analysis modules may contain only plain function definitions and a module docstring",
             ));
         };
-        let fn_name = func.name.to_string();
+        let fn_name = identifier(func.name.as_str());
         if definitions.contains_key(&fn_name) {
             return Err(problem(
                 source,
@@ -187,7 +199,7 @@ fn definition(source: &str, name: &str) -> Result<(Vec<String>, Vec<Stmt>)> {
         definitions.insert(fn_name, func);
     }
 
-    let Some(target) = definitions.remove(name) else {
+    let Some(target) = definitions.remove(&identifier(name)) else {
         return Err(RvcsError::msg(format!(
             "function {name:?} does not occur in the selected file"
         )));
@@ -197,7 +209,7 @@ fn definition(source: &str, name: &str) -> Result<(Vec<String>, Vec<Stmt>)> {
         .args
         .args
         .iter()
-        .map(|a| a.def.arg.to_string())
+        .map(|a| identifier(a.def.arg.as_str()))
         .collect();
     let unique_names: HashSet<&str> = names.iter().map(String::as_str).collect();
     if unique_names.len() != names.len() {
@@ -250,8 +262,8 @@ impl<'a> Compiler<'a> {
                 )),
             },
             Expr::Name(n) => {
-                let id = n.id.as_str();
-                env.get(id).copied().ok_or_else(|| {
+                let id = identifier(n.id.as_str());
+                env.get(&id).copied().ok_or_else(|| {
                     problem(self.source, node, format!("unknown or unbound name {id:?}"))
                 })
             }
@@ -346,7 +358,7 @@ impl<'a> Compiler<'a> {
                             "assignment requires a single local name",
                         ));
                     };
-                    let var_name = target_name.id.to_string();
+                    let var_name = identifier(target_name.id.as_str());
                     if self.diagram.variables.contains_key(&var_name) {
                         return Err(problem(
                             self.source,
@@ -439,7 +451,7 @@ fn stmts_size(stmts: &[Stmt]) -> usize {
 fn all_names_in_essential(expr: &Expr, essential: &HashSet<String>) -> bool {
     match expr {
         Expr::Constant(_) => true,
-        Expr::Name(n) => essential.contains(n.id.as_str()),
+        Expr::Name(n) => essential.contains(&identifier(n.id.as_str())),
         Expr::UnaryOp(u) => all_names_in_essential(&u.operand, essential),
         Expr::BoolOp(b) => b.values.iter().all(|v| all_names_in_essential(v, essential)),
         Expr::BinOp(b) => {
@@ -525,7 +537,7 @@ fn unparse_prec(expr: &Expr, ambient: Prec, out: &mut String) {
             Constant::Bool(false) => out.push_str("False"),
             _ => {}
         },
-        Expr::Name(n) => out.push_str(n.id.as_str()),
+        Expr::Name(n) => out.push_str(&identifier(n.id.as_str())),
         Expr::UnaryOp(u) => {
             out.push_str("not ");
             unparse_prec(&u.operand, Prec::Not, out);
@@ -724,7 +736,7 @@ pub fn analyze(
     let rewrite = seek_rewrite(&mut d, &recorded_exprs, root, &body, &essential)?;
 
     let mut report = domain_fields(&d, &distribution);
-    report.insert("function".to_string(), json!(name));
+    report.insert("function".to_string(), json!(identifier(name)));
     report.insert("behavior_id".to_string(), json!(behavior_id));
     report.insert("output_true_probability".to_string(), json!(out_true_prob));
     report.insert("inputs".to_string(), Value::Array(inputs));
@@ -767,7 +779,7 @@ pub fn compare(
     };
 
     let mut report = domain_fields(&d, &distribution);
-    report.insert("function".to_string(), json!(name));
+    report.insert("function".to_string(), json!(identifier(name)));
     report.insert("old_behavior_id".to_string(), json!(d.digest(old_root)));
     report.insert("new_behavior_id".to_string(), json!(d.digest(new_root)));
     report.insert("equivalent".to_string(), json!(old_root == new_root));
