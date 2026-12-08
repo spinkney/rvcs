@@ -8,6 +8,7 @@ use crate::diagram::{Diagram, NodeRef};
 use crate::error::{Result, RvcsError};
 use crate::json_util::StrictJson;
 use crate::rational::{Rat, rat_frac, rat_int, rat_str};
+use crate::semantics::identifier;
 
 fn metrics_json(covariance: &Rat, variance: &Rat, pivot: &Rat, risk: &Rat) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
@@ -206,7 +207,7 @@ fn build_joint_law(diagram: &Diagram, workload: &StrictJson) -> Result<InputLaw>
                 && arr
                     .iter()
                     .zip(&diagram.names)
-                    .all(|(v, expected)| v.as_str() == Some(expected.as_str()))
+                    .all(|(v, expected)| v.as_str().is_some_and(|s| identifier(s) == *expected))
         });
     if !inputs_ok {
         return Err(RvcsError::msg(

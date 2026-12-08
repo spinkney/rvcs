@@ -7,6 +7,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -114,12 +115,58 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read a child stream to its end on a separate thread. The thread is never joined: a
+/// process that outlives the deadline may hold the stream open, and the caller must not wait.
+fn drain<R: Read + Send + 'static>(mut stream: R) -> Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        let _ = sender.send(buf);
+    });
+    receiver
+}
+
+fn drained(receiver: &Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+    match receiver.try_recv() {
+        Ok(buf) => Some(buf),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Vec::new()),
+    }
+}
+
+/// Report whether the adapter process has exited, without reaping it. An unreaped process
+/// keeps its ID, which is also the ID of the process group it leads, so that group can still
+/// be signalled without any risk of the ID having passed to an unrelated process.
+fn leader_has_exited(pid: libc::pid_t) -> std::io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // With WNOHANG and nothing to report, si_signo keeps the zero it was given.
+        return Ok(info.si_signo != 0);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
 pub struct Harness<'a> {
     db: &'a Connection,
     plan: &'a Value,
     directory: PathBuf,
     original: PathBuf,
     alternatives: HashMap<String, Value>,
+    invoked: HashMap<String, PathBuf>,
     timeout: Duration,
 }
 
@@ -140,6 +187,19 @@ impl<'a> Harness<'a> {
             return Err(RvcsError::msg(
                 "registered executable fingerprint changed; register the new environment separately",
             ));
+        }
+
+        // The fingerprint pins the file a host tool resolves to. Execute it through the path it
+        // was found at: virtual-environment interpreters (via argv[0], or _NSGetExecutablePath on
+        // macOS framework builds) and multi-call binaries depend on the link path used to start them.
+        let mut invoked = HashMap::new();
+        for (name, tool) in recorded_obj {
+            if tool["source"].as_str() != Some("host") {
+                continue;
+            }
+            if let Some(found) = editplan::which_executable(name) {
+                invoked.insert(name.clone(), std::path::absolute(found)?);
+            }
         }
 
         let original = directory.join("original");
@@ -164,6 +224,7 @@ impl<'a> Harness<'a> {
             directory: directory.to_path_buf(),
             original,
             alternatives,
+            invoked,
             timeout: Duration::from_secs(timeout_secs),
         })
     }
@@ -173,9 +234,21 @@ impl<'a> Harness<'a> {
         let source_kind = tool_info["source"].as_str().unwrap_or("host");
         let tool_path = tool_info["path"].as_str().unwrap_or(&argv[0]);
         let program = if source_kind == "host" {
-            tool_path.to_string()
+            if let Some(found) = self.invoked.get(&argv[0]) {
+                if fs::canonicalize(found)
+                    .ok()
+                    .is_none_or(|resolved| resolved.to_string_lossy() != tool_path)
+                {
+                    return Err(RvcsError::msg(
+                        "registered executable fingerprint changed; register the new environment separately",
+                    ));
+                }
+                found.clone()
+            } else {
+                PathBuf::from(tool_path)
+            }
         } else {
-            format!("./{tool_path}")
+            PathBuf::from(format!("./{tool_path}"))
         };
 
         let scratch = tempfile::Builder::new().tempdir_in(&self.directory)?;
@@ -218,57 +291,75 @@ impl<'a> Harness<'a> {
                 )));
             }
         };
+        let pid = child.id() as libc::pid_t;
 
         let mut child_stdin = child.stdin.take().unwrap();
-        let mut child_stdout = child.stdout.take().unwrap();
-        let mut child_stderr = child.stderr.take().unwrap();
-
         let stdin_payload = input_data.to_vec();
-        let writer = thread::spawn(move || {
+        // Not joined, for the same reason as the readers: the adapter may never read its input.
+        thread::spawn(move || {
             let _ = child_stdin.write_all(&stdin_payload);
-            drop(child_stdin);
         });
-        let out_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = child_stdout.read_to_end(&mut buf);
-            buf
-        });
-        let err_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = child_stderr.read_to_end(&mut buf);
-            buf
-        });
+        let out_reader = drain(child.stdout.take().unwrap());
+        let err_reader = drain(child.stderr.take().unwrap());
 
+        // An observation is complete when the adapter has exited and both of its output
+        // streams have ended. A process it started can keep a stream open after it exits;
+        // the observer cannot tell that from an adapter that is still writing, so the
+        // registered deadline covers the whole observation.
         let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        unsafe {
-                            let _ = libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                        }
-                        let _ = child.wait();
-                        let _ = writer.join();
-                        let _ = out_reader.join();
-                        let _ = err_reader.join();
-                        return Ok(Observation::err("adapter timed out"));
+        let mut exited = false;
+        let mut wait_error = None;
+        let mut out = None;
+        let mut err = None;
+        let complete = loop {
+            if !exited {
+                match leader_has_exited(pid) {
+                    Ok(done) => exited = done,
+                    Err(e) => {
+                        wait_error = Some(e);
+                        break false;
                     }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(err) => {
-                    let _ = writer.join();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
-                    return Ok(Observation::err(format!("adapter wait failed: {err}")));
                 }
             }
-        }
-        .unwrap();
+            if out.is_none() {
+                out = drained(&out_reader);
+            }
+            if err.is_none() {
+                err = drained(&err_reader);
+            }
+            if exited && out.is_some() && err.is_some() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
 
-        let _ = writer.join();
-        let out = out_reader.join().unwrap_or_default();
-        let err = err_reader.join().unwrap_or_default();
+        if let Some(e) = wait_error {
+            return Ok(Observation::err(format!("adapter wait failed: {e}")));
+        }
+        // The adapter is still running or not yet reaped, so the group ID is still its own.
+        // Killing the group stops an adapter that timed out and removes whatever a finished
+        // one left running in its session, so one invocation cannot disturb the next.
+        unsafe {
+            let _ = libc::killpg(pid, libc::SIGKILL);
+        }
+        let status = child.wait();
+        if !complete {
+            return Ok(Observation::err(if exited {
+                "adapter timed out: it exited but its output did not end \
+                 (a process it started may still hold the stream open)"
+            } else {
+                "adapter timed out"
+            }));
+        }
+        let status = match status {
+            Ok(st) => st,
+            Err(e) => return Ok(Observation::err(format!("adapter wait failed: {e}"))),
+        };
+        let out = out.unwrap_or_default();
+        let err = err.unwrap_or_default();
 
         if !status.success() {
             let code = status

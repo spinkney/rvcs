@@ -193,6 +193,15 @@ pub enum Commands {
     },
 }
 
+/// `println!` for command output. When the reader stops early (`rvcs log | head`) the pipe
+/// closes and `println!` would panic; here that is an error which `main_entry` treats as the
+/// ordinary end of output.
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        writeln!(io::stdout(), $($arg)*)?
+    };
+}
+
 fn parse_target(spec: &str) -> Result<(String, String)> {
     let Some((raw_path, name)) = spec.rsplit_once("::") else {
         return Err(RvcsError::msg("specify a function as PATH::FUNCTION"));
@@ -200,7 +209,7 @@ fn parse_target(spec: &str) -> Result<(String, String)> {
     if raw_path.is_empty() || !semantics::is_python_identifier(name) {
         return Err(RvcsError::msg("specify a function as PATH::FUNCTION"));
     }
-    Ok((store::path_key(raw_path)?, name.to_string()))
+    Ok((store::path_key(raw_path)?, semantics::identifier(name)))
 }
 
 fn parse_probabilities(items: &[String]) -> Result<BTreeMap<String, Rat>> {
@@ -211,14 +220,15 @@ fn parse_probabilities(items: &[String]) -> Result<BTreeMap<String, Rat>> {
                 "expected a unique INPUT=P specification, got {item:?}"
             )));
         };
-        if !semantics::is_python_identifier(name) || result.contains_key(name) {
+        let key = semantics::identifier(name);
+        if !semantics::is_python_identifier(name) || result.contains_key(&key) {
             return Err(RvcsError::msg(format!(
                 "expected a unique INPUT=P specification, got {item:?}"
             )));
         }
         let frac = parse_fraction(text)
             .map_err(|_| RvcsError::msg(format!("invalid probability {text:?}")))?;
-        result.insert(name.to_string(), frac);
+        result.insert(key, frac);
     }
     Ok(result)
 }
@@ -270,7 +280,7 @@ fn py_bool(b: bool) -> &'static str {
     if b { "True" } else { "False" }
 }
 
-pub fn display_report(report: &Value, oid: &str, as_json: bool) {
+pub fn display_report(report: &Value, oid: &str, as_json: bool) -> Result<()> {
     if as_json {
         let mut merged = serde_json::Map::new();
         merged.insert("evidence_id".to_string(), json!(oid));
@@ -279,15 +289,15 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
                 merged.insert(k.clone(), v.clone());
             }
         }
-        println!("{}", pretty_ascii(&Value::Object(merged)));
-        return;
+        outln!("{}", pretty_ascii(&Value::Object(merged)));
+        return Ok(());
     }
 
     let op = report["operation"].as_str().unwrap_or("");
     if op == "site-filtration" {
         if let Some(sites) = report["sites"].as_array() {
             for site in sites {
-                println!(
+                outln!(
                     "{}    ordered energy {}    energy given all other sites {}    overlap mass {}",
                     site["name"].as_str().unwrap_or(""),
                     site["ordered_increment"].as_str().unwrap_or(""),
@@ -298,31 +308,31 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
                 );
             }
         }
-        println!(
+        outln!(
             "Residual variance  {}\nEvidence  {oid}",
             report["unexplained_after_all_sites"].as_str().unwrap_or("")
         );
-        return;
+        return Ok(());
     }
 
     if op == "edit-plan" || op == "edit-profile" {
         if let Some(edits) = report["edits"].as_array() {
             for edit in edits {
-                println!(
+                outln!(
                     "{:>3}  {}   ({} bytes saved)",
                     edit["index"].as_u64().unwrap_or(0),
                     edit["name"].as_str().unwrap_or(""),
                     edit["bytes_saved"].as_i64().unwrap_or(0),
                 );
                 if let Some(ctc) = edit.get("case_then_code") {
-                    println!(
+                    outln!(
                         "     code energy given case  {}    paired risk  {}    {}",
                         ctc["code_energy"].as_str().unwrap_or(""),
                         edit["paired_risk"].as_str().unwrap_or(""),
                         edit["status"].as_str().unwrap_or(""),
                     );
                 } else if edit.get("status").and_then(|v| v.as_str()) == Some("incomplete") {
-                    println!(
+                    outln!(
                         "     {} unassessable discovery cases",
                         edit["failed_cases"].as_u64().unwrap_or(0)
                     );
@@ -330,12 +340,12 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
             }
         }
         let label = if op == "edit-plan" { "Plan" } else { "Evidence" };
-        println!("{label}  {oid}");
-        return;
+        outln!("{label}  {oid}");
+        return Ok(());
     }
 
     if op == "edit-audit" {
-        println!(
+        outln!(
             "{}   |   {}",
             report["name"].as_str().unwrap_or(""),
             report["decision"].as_str().unwrap_or(""),
@@ -344,7 +354,7 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
             Value::Null => "None".to_string(),
             other => other.to_string(),
         };
-        println!(
+        outln!(
             "{} trials, {} observed differences, {} unassessable, first crossing {}",
             report["trials"].as_u64().unwrap_or(0),
             report["observed_differences"].as_u64().unwrap_or(0),
@@ -356,13 +366,13 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
             .and_then(|v| v.get("seed"))
             .and_then(|v| v.as_str())
         {
-            println!("Witness seed  {seed}");
+            outln!("Witness seed  {seed}");
         }
-        println!("Evidence  {oid}");
-        return;
+        outln!("Evidence  {oid}");
+        return Ok(());
     }
 
-    println!(
+    outln!(
         "{}::{}   |   {} Boolean assignments   |   {}",
         report["path"].as_str().unwrap_or(""),
         report["function"].as_str().unwrap_or(""),
@@ -370,7 +380,7 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
         report["law"].as_str().unwrap_or(""),
     );
     if op == "analyze" {
-        println!(
+        outln!(
             "{:<16} {:>15} {:>13} {:>12} {:>16}   Body use",
             "Input", "Marginal indep.", "Cond. indep.", "Pivot mass", "Best drop error"
         );
@@ -391,7 +401,7 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
                 } else {
                     "no"
                 };
-                println!(
+                outln!(
                     "{:<16} {:>15} {:>13} {:>12} {:>16}   {}",
                     row["input"].as_str().unwrap_or(""),
                     marginal,
@@ -403,35 +413,36 @@ pub fn display_report(report: &Value, oid: &str, as_json: bool) {
             }
         }
         if let Some(proposal) = report.get("rewrite").and_then(|v| v.as_object()) {
-            println!(
+            outln!(
                 "Verified body  {}",
                 proposal["return_statement"].as_str().unwrap_or("")
             );
-            println!(
+            outln!(
                 "Executable syntax nodes  {} -> {}",
                 proposal["old_nodes"].as_u64().unwrap_or(0),
                 proposal["new_nodes"].as_u64().unwrap_or(0),
             );
         } else {
-            println!("Rewrite search found no strictly smaller verified body.");
+            outln!("Rewrite search found no strictly smaller verified body.");
         }
     } else if report["equivalent"].as_bool() == Some(true) {
-        println!("Equal returns on every Boolean assignment.");
+        outln!("Equal returns on every Boolean assignment.");
     } else if let Some(example) = report.get("witness").and_then(|v| v.as_object()) {
-        println!(
+        outln!(
             "Changed returns on probability mass  {}",
             report["probability_changed"].as_str().unwrap_or("")
         );
         if let Some(inp) = example.get("input").and_then(|v| v.as_object()) {
-            println!("Witness  {}", format_witness_map(inp));
+            outln!("Witness  {}", format_witness_map(inp));
         }
-        println!(
+        outln!(
             "Return  {} -> {}",
             py_bool(example["old_return"].as_bool().unwrap_or(false)),
             py_bool(example["new_return"].as_bool().unwrap_or(false)),
         );
     }
-    println!("Evidence  {oid}");
+    outln!("Evidence  {oid}");
+    Ok(())
 }
 
 fn parse_span(span: &str) -> Result<(usize, usize)> {
@@ -471,13 +482,13 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             remove,
             files,
         } => {
-            println!(
+            outln!(
                 "{}",
                 store::commit_files(db, root, &branch, &message, &files, &remove)?
             );
         }
         Commands::Branch { name, revision } => {
-            println!("{}", store::branch_at(db, &name, &revision)?);
+            outln!("{}", store::branch_at(db, &name, &revision)?);
         }
         Commands::Merge {
             source,
@@ -487,7 +498,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
         } => {
             let (result, revision) =
                 store::merge_into(db, root, &into, &source, message.as_deref(), &resolve)?;
-            println!("{result} {revision}");
+            outln!("{result} {revision}");
         }
         Commands::Log { revision } => {
             let mut cur = Some(store::resolve(db, &revision)?);
@@ -502,7 +513,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
                     .unwrap_or_default();
                 let short = &rev[..rev.len().min(12)];
                 let msg = commit["message"].as_str().unwrap_or("");
-                println!("{short}{extra} {msg}");
+                outln!("{short}{extra} {msg}");
                 cur = commit
                     .get("parent")
                     .and_then(|v| v.as_str())
@@ -512,10 +523,10 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
         Commands::Status { branch } => {
             let changes = store::working_changes(db, root, &branch)?;
             if changes.is_empty() {
-                println!("Tracked files match the snapshot.");
+                outln!("Tracked files match the snapshot.");
             } else {
                 for (status, key) in changes {
-                    println!("{status} {key}");
+                    outln!("{status} {key}");
                 }
             }
         }
@@ -565,7 +576,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             }
             let report_val = Value::Object(report);
             let oid = store::save_report(db, &report_val, std::slice::from_ref(&rev))?;
-            display_report(&report_val, &oid, opts.json);
+            display_report(&report_val, &oid, opts.json)?;
         }
         Commands::Diff {
             old,
@@ -591,10 +602,10 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
                         .into_iter()
                         .map(|(status, key)| json!({ "status": status, "path": key }))
                         .collect();
-                    println!("{}", pretty_ascii(&Value::Array(arr)));
+                    outln!("{}", pretty_ascii(&Value::Array(arr)));
                 } else {
                     for (status, key) in changes {
-                        println!("{status} {key}");
+                        outln!("{status} {key}");
                     }
                 }
                 return Ok(());
@@ -628,7 +639,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             }
             let report_val = Value::Object(report);
             let oid = store::save_report(db, &report_val, &[left, right])?;
-            display_report(&report_val, &oid, opts.json);
+            display_report(&report_val, &oid, opts.json)?;
         }
         Commands::Reports { revision } => {
             let rev = store::resolve(db, &revision)?;
@@ -636,7 +647,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
                 db.prepare("SELECT report FROM evidence_at WHERE revision=?1 ORDER BY report")?;
             let rows = stmt.query_map(params![rev], |r| r.get::<_, String>(0))?;
             for row in rows {
-                println!("{}", row?);
+                outln!("{}", row?);
             }
         }
         Commands::Evidence { id } => {
@@ -644,7 +655,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             let raw = store::get(db, &oid, "evidence")?;
             let report: Value = serde_json::from_slice(&raw)
                 .map_err(|_| RvcsError::msg(format!("corrupt evidence JSON {oid}")))?;
-            display_report(&report, &oid, true);
+            display_report(&report, &oid, true)?;
         }
         Commands::Filtration {
             revision,
@@ -652,7 +663,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             json,
         } => {
             let (eid, report) = filtration::from_revision(db, &revision, &table)?;
-            display_report(&report, &eid, json);
+            display_report(&report, &eid, json)?;
         }
         Commands::Number {
             reference,
@@ -676,12 +687,12 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
             json,
         } => {
             let (oid, plan) = editplan::register(db, &revision, &contract)?;
-            display_report(&plan, &oid, json);
+            display_report(&plan, &oid, json)?;
         }
         Commands::Profile { plan: plan_ref, json } => {
             let (oid, plan) = editplan::load(db, &plan_ref)?;
             let (eid, report) = experiments::profile(db, &oid, &plan)?;
-            display_report(&report, &eid, json);
+            display_report(&report, &eid, json)?;
         }
         Commands::Audit {
             plan: plan_ref,
@@ -691,7 +702,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
         } => {
             let (oid, plan) = editplan::load(db, &plan_ref)?;
             let (eid, report) = experiments::audit(db, root, &oid, &plan, index, to)?;
-            display_report(&report, &eid, json);
+            display_report(&report, &eid, json)?;
         }
         Commands::Proposal {
             plan: plan_ref,
@@ -720,7 +731,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
                     "candidate_tree": edit["candidate_tree"],
                     "changes": edit["changes"],
                 });
-                println!("{}", pretty_ascii(&out));
+                outln!("{}", pretty_ascii(&out));
             }
         }
         Commands::Replay {
@@ -748,7 +759,7 @@ fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands)
                 "original": experiments::describe(&old),
                 "candidate": experiments::describe(&new),
             });
-            println!("{}", pretty_ascii(&out));
+            outln!("{}", pretty_ascii(&out));
         }
     }
     Ok(())
@@ -765,13 +776,13 @@ where
             let mut input = String::new();
             io::stdin().read_to_string(&mut input)?;
             let decoded = numbering::decode(input.trim())?;
-            println!("{}", pretty_ascii(&decoded));
+            outln!("{}", pretty_ascii(&decoded));
             Ok(())
         }
         Commands::Init => {
             let cwd = std::env::current_dir()?;
             store::initialize(&cwd)?;
-            println!("Initialized local rvcs repository.");
+            outln!("Initialized local rvcs repository.");
             Ok(())
         }
         other => {
@@ -786,6 +797,8 @@ where
 pub fn main_entry() -> i32 {
     match execute(std::env::args_os()) {
         Ok(()) => 0,
+        // Only standard output is written through a pipe that the other side may close.
+        Err(RvcsError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => 0,
         Err(err) => {
             eprintln!("rvcs: {err}");
             1

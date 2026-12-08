@@ -513,3 +513,59 @@ fn parity_64_inputs_without_enumerating_domain() {
     assert!(inputs.iter().all(|r| r["pivot_probability"] == "1"));
     assert!(inputs.iter().all(|r| r["marginal_independent"] == true));
 }
+
+#[test]
+fn identifiers_are_compared_in_nfkc_form_as_python_does() {
+    let none = BTreeMap::new();
+
+    // U+FB01 and "fi" are one identifier in Python, so this assignment rebinds the parameter
+    // and the function returns `a`. Treating them as distinct names would certify `return ﬁ`.
+    let rebinding = "def f(a, \u{fb01}):\n    fi = a\n    return \u{fb01}\n";
+    let err = analyze(rebinding.as_bytes(), "f", &none, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rebinding a parameter"), "{err}");
+
+    // Fullwidth U+FF41 names the parameter `a`.
+    let aliased = "def f(a, b):\n    return \u{ff41} ^ b\n";
+    let report = analyze(aliased.as_bytes(), "f", &none, None).unwrap();
+    for row in report["inputs"].as_array().unwrap() {
+        assert_eq!(row["pivot_probability"].as_str().unwrap(), "1");
+    }
+    let plain = b"def f(a, b):\n    return a ^ b\n";
+    let same = compare(aliased.as_bytes(), plain, "f", &none, None).unwrap();
+    assert!(same["equivalent"].as_bool().unwrap());
+
+    // Reports, probabilities and the selected function use the normal form.
+    let ligature = "def \u{fb01}lter(\u{fb01}, other):\n    kept = \u{fb01}\n    return kept\n";
+    let mut weights = BTreeMap::new();
+    weights.insert("fi".to_string(), rat_frac(1, 3));
+    for name in ["filter", "\u{fb01}lter"] {
+        let report = analyze(ligature.as_bytes(), name, &weights, None).unwrap();
+        assert_eq!(report["input_order"], serde_json::json!(["fi", "other"]));
+        assert_eq!(report["output_true_probability"].as_str().unwrap(), "1/3");
+        assert_eq!(
+            report["rewrite"]["return_statement"].as_str().unwrap(),
+            "return fi"
+        );
+    }
+
+    let workload = parse_strict_json(
+        "{\"inputs\":[\"\u{fb01}\",\"other\"],\"counts\":{\"00\":3,\"10\":1}}".as_bytes(),
+        "dup",
+    )
+    .unwrap();
+    let joint = analyze(ligature.as_bytes(), "filter", &none, Some(&workload)).unwrap();
+    assert_eq!(joint["output_true_probability"].as_str().unwrap(), "1/4");
+
+    // Names that collide after normalization are duplicates.
+    for source in [
+        "def f(\u{fb01}, fi): return fi",
+        "def f(a): return a\ndef \u{ff46}(a): return a",
+    ] {
+        assert!(
+            analyze(source.as_bytes(), "f", &none, None).is_err(),
+            "{source}"
+        );
+    }
+}
