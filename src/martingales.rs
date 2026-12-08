@@ -58,12 +58,71 @@ pub fn doob_profile(pairs: &[(Vec<u8>, Vec<u8>)]) -> Result<Value> {
     }))
 }
 
+/// The alternatives `q < epsilon` whose likelihood ratios the risk test mixes. Any fixed
+/// choice gives a test supermartingale under the null. The choice decides which true risks
+/// the test can ever certify, so a plan registers it before validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mixture {
+    /// `q = 0` and `q = epsilon / 2` with half the capital each. The `epsilon / 2` component
+    /// grows only while the loss rate stays below `ln r / (ln 2 + ln r)`, where
+    /// `r = (1 - epsilon / 2) / (1 - epsilon)`. That is about `0.72 epsilon`, and `q = 0`
+    /// ends at the first loss. Above that rate a stream crosses only by early luck, with a
+    /// probability that does not approach one as trials accumulate.
+    TwoPoint,
+    /// `q_k = epsilon (1 - 2^-k)` for `k = 0, ..., DYADIC_DEPTH`. Each alternative halves the
+    /// distance to `epsilon` and receives half the capital of the one before it. The last
+    /// receives what remains. `q_0` and `q_1` are the two-point alternatives, and half the
+    /// capital stays on `q = 0`. Some component grows at every true risk below about
+    /// `epsilon (1 - 2^-(DYADIC_DEPTH + 1))`.
+    Dyadic,
+}
+
+impl Mixture {
+    pub const DYADIC_DEPTH: u32 = 12;
+
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "two-point" => Ok(Self::TwoPoint),
+            "dyadic" => Ok(Self::Dyadic),
+            _ => Err(RvcsError::msg(
+                "mixture must be \"two-point\" or \"dyadic\"",
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TwoPoint => "two-point",
+            Self::Dyadic => "dyadic",
+        }
+    }
+
+    /// Each alternative as `q / epsilon` with its integer share of the initial capital.
+    fn components(self) -> Vec<(Rat, BigInt)> {
+        match self {
+            Self::TwoPoint => vec![
+                (Rat::zero(), BigInt::one()),
+                (rat_frac(1, 2), BigInt::one()),
+            ],
+            Self::Dyadic => (0..=Self::DYADIC_DEPTH)
+                .map(|k| {
+                    let ratio = Rat::one() - rat_frac(1, BigInt::one() << k);
+                    let halvings = (Self::DYADIC_DEPTH - k).saturating_sub(1);
+                    (ratio, BigInt::one() << halvings)
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RiskTest {
     pub epsilon: Rat,
     pub alpha: Rat,
-    pub wealth: [BigInt; 2],
-    factors: [(Rat, Rat); 2],
+    pub mixture: Mixture,
+    pub wealth: Vec<BigInt>,
+    factors: Vec<(Rat, Rat)>,
+    shares: BigInt,
     pub n: u64,
     pub losses: u64,
     pub crossed_at: Option<u64>,
@@ -73,6 +132,10 @@ impl RiskTest {
     pub const SCALE: u64 = 1u64 << 48;
 
     pub fn new(epsilon: Rat, alpha: Rat) -> Result<Self> {
+        Self::with_mixture(epsilon, alpha, Mixture::TwoPoint)
+    }
+
+    pub fn with_mixture(epsilon: Rat, alpha: Rat, mixture: Mixture) -> Result<Self> {
         let one = Rat::one();
         if !(epsilon.is_positive() && epsilon < one && alpha.is_positive() && alpha < one) {
             return Err(RvcsError::msg(
@@ -80,21 +143,22 @@ impl RiskTest {
             ));
         }
         let scale = BigInt::from(Self::SCALE);
-        let q0 = Rat::zero();
-        let q1 = &epsilon / rat_int(2);
-        let f0 = (
-            (&one - &q0) / (&one - &epsilon),
-            &q0 / &epsilon,
-        );
-        let f1 = (
-            (&one - &q1) / (&one - &epsilon),
-            &q1 / &epsilon,
-        );
+        let mut wealth = Vec::new();
+        let mut factors = Vec::new();
+        let mut shares = BigInt::zero();
+        for (ratio, share) in mixture.components() {
+            let q = &epsilon * &ratio;
+            factors.push(((&one - &q) / (&one - &epsilon), ratio));
+            wealth.push(&scale * &share);
+            shares += share;
+        }
         Ok(Self {
             epsilon,
             alpha,
-            wealth: [scale.clone(), scale],
-            factors: [f0, f1],
+            mixture,
+            wealth,
+            factors,
+            shares,
             n: 0,
             losses: 0,
             crossed_at: None,
@@ -102,8 +166,8 @@ impl RiskTest {
     }
 
     pub fn capital(&self) -> Rat {
-        let total = &self.wealth[0] + &self.wealth[1];
-        rat_frac(total, BigInt::from(2u128 * (Self::SCALE as u128)))
+        let total: BigInt = self.wealth.iter().sum();
+        rat_frac(total, BigInt::from(Self::SCALE) * &self.shares)
     }
 
     pub fn update(&mut self, loss: u8) -> Result<()> {
@@ -133,7 +197,7 @@ impl RiskTest {
         } else {
             "inconclusive"
         };
-        json!({
+        let mut report = json!({
             "trials": self.n,
             "conservative_losses": self.losses,
             "epsilon": rat_str(&self.epsilon),
@@ -142,6 +206,11 @@ impl RiskTest {
             "threshold": rat_str(&threshold),
             "first_crossing": self.crossed_at,
             "decision": decision,
-        })
+        });
+        // The default keeps the report it has always had.
+        if self.mixture != Mixture::TwoPoint {
+            report["mixture"] = json!(self.mixture.name());
+        }
+        report
     }
 }

@@ -1,7 +1,7 @@
 use num_bigint::BigUint;
 use rvcs::filtration::{site_profile, symbol};
 use rvcs::json_util::parse_strict_json;
-use rvcs::martingales::{RiskTest, doob_profile};
+use rvcs::martingales::{Mixture, RiskTest, doob_profile};
 use rvcs::numbering::{decode, inverse_hex, length_code, natural_hex};
 use rvcs::rational::{Rat, parse_fraction, rat_frac, rat_int};
 
@@ -228,6 +228,54 @@ fn martingale_inequality_and_optional_stopping_by_path_enumeration() {
     let crossing_prob = visit(&RiskTest::new(eps.clone(), alpha.clone()).unwrap(), 0, 0, &eps);
     assert!(crossing_prob > rat_int(0));
     assert!(crossing_prob <= alpha);
+
+    // The same enumeration for the other registrable mixture, rounding included.
+    let dyadic = RiskTest::with_mixture(eps.clone(), alpha.clone(), Mixture::Dyadic).unwrap();
+    assert_eq!(dyadic.capital(), rat_int(1));
+    let crossing_prob = visit(&dyadic, 0, 0, &eps);
+    assert!(crossing_prob > rat_int(0));
+    assert!(crossing_prob <= alpha);
+}
+
+#[test]
+fn dyadic_mixture_certifies_a_risk_inside_the_two_point_blind_interval() {
+    let eps = parse_fraction("1/10").unwrap();
+    let alpha = parse_fraction("1/40").unwrap();
+    let mut two_point = RiskTest::new(eps.clone(), alpha.clone()).unwrap();
+    let mut dyadic = RiskTest::with_mixture(eps.clone(), alpha.clone(), Mixture::Dyadic).unwrap();
+
+    // Two losses in every 25 trials. The rate 0.8 epsilon is acceptable under the contract
+    // and above the 0.724 epsilon at which the epsilon/2 alternative stops growing.
+    for trial in 1..=6000u64 {
+        let loss = u8::from(trial % 25 == 12 || trial % 25 == 24);
+        two_point.update(loss).unwrap();
+        dyadic.update(loss).unwrap();
+    }
+    assert_eq!(dyadic.crossed_at, Some(2386));
+    assert_eq!(dyadic.report()["mixture"], "dyadic");
+
+    // The two-point capital has decayed to exactly zero, which no later stream can leave.
+    assert_eq!(two_point.crossed_at, None);
+    assert_eq!(two_point.capital(), rat_int(0));
+    for _ in 0..1000 {
+        two_point.update(0).unwrap();
+    }
+    assert_eq!(two_point.crossed_at, None);
+    assert!(two_point.report().get("mixture").is_none());
+
+    // Half the capital stays on q = 0, so a stream without losses is not delayed.
+    let mut clean = RiskTest::with_mixture(eps, alpha, Mixture::Dyadic).unwrap();
+    for _ in 0..45 {
+        clean.update(0).unwrap();
+    }
+    assert_eq!(clean.crossed_at, Some(41));
+
+    assert_eq!(Mixture::parse("two-point").unwrap(), Mixture::TwoPoint);
+    assert_eq!(
+        Mixture::parse(Mixture::Dyadic.name()).unwrap(),
+        Mixture::Dyadic
+    );
+    assert!(Mixture::parse("triadic").is_err());
 }
 
 #[test]

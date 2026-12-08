@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, RvcsError};
 use crate::json_util::{StrictJson, encoded, parse_strict_json};
+use crate::martingales::Mixture;
 use crate::numbering;
 use crate::rational::{rat_int, rat_str, rate_from_json};
 use crate::store::{self, TreeEntry, TreeMap};
@@ -481,6 +482,7 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         "discovery_seeds",
         "epsilon",
         "alpha",
+        "mixture",
         "scan_duplicates",
         "edits",
         "revision_edits",
@@ -543,6 +545,10 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
 
     let alpha = rate_from_json(config.get("alpha"), "1/20", "alpha")?;
     let epsilon = rate_from_json(config.get("epsilon"), "1/100", "epsilon")?;
+    let mixture = match config.get("mixture") {
+        None => Mixture::TwoPoint,
+        Some(value) => Mixture::parse(value.as_str().unwrap_or(""))?,
+    };
 
     let observer = config
         .get("observer")
@@ -618,7 +624,7 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         }
 
         let per_candidate_alpha = &alpha / rat_int(edits.len());
-        let plan = json!({
+        let mut plan = json!({
             "operation": "edit-plan",
             "model": "rvcs/paired-edit/v1",
             "revision": revision,
@@ -638,6 +644,11 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
             "workload": workload,
             "environment": environment,
         });
+        // A plan without this field uses the two-point mixture, so existing plans and
+        // contracts keep their IDs and their audit streams.
+        if mixture != Mixture::TwoPoint {
+            plan["mixture"] = json!(mixture.name());
+        }
         let oid = store::attach_report(db, &plan, std::slice::from_ref(&revision))?;
         Ok((oid, plan))
     })
