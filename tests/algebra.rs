@@ -784,3 +784,66 @@ def route(a: bool, b: bool, c: bool) -> str:
     assert!(!type_diff["equivalent"].as_bool().unwrap());
     assert_eq!(type_diff["probability_changed"], "1");
 }
+
+#[test]
+fn helper_calls_respect_function_wide_local_bindings() {
+    let baseline = b"def f(x): return x\n";
+    let examples = [
+        "def ident(x): return x\ndef f(x):\n    y = ident(x)\n    ident = False\n    return y\n",
+        "def ident(x): return x\ndef f(x):\n    if x:\n        return ident(x)\n    else:\n        ident = False\n        return ident\n",
+        "def fi(x): return x\ndef f(x):\n    if x:\n        return fi(x)\n    ﬁ = False\n    return ﬁ\n",
+        "def ident(x): return x\ndef g(x):\n    ident = ident(x)\n    return ident\ndef f(x): return g(x)\n",
+    ];
+    for source in examples {
+        let err = analyze(source.as_bytes(), "f", &BTreeMap::new(), None).unwrap_err();
+        assert!(err.to_string().contains("local variable"), "{err}");
+        assert!(compare(baseline, source.as_bytes(), "f", &BTreeMap::new(), None).is_err());
+    }
+    let other_scope = b"def ident(x): return x\ndef g(): ident = False; return ident\ndef f(x): return ident(x)";
+    let diff = compare(baseline, other_scope, "f", &BTreeMap::new(), None).unwrap();
+    assert_eq!(diff["equivalent"], true);
+}
+
+#[test]
+fn source_encoding_must_match_the_supported_decoder() {
+    let plain = "def f(x): return 'café' if x else 'none'\n";
+    for header in [
+        "# coding: latin-1\n",
+        "#!/usr/bin/python3\r\n# -*- coding=cp1252 -*-\r\n",
+        "\n  # encoding: latin1\n",
+        "\u{feff}# coding: latin-1\n",
+        "\u{feff}# coding: utf8\n",
+    ] {
+        let text = format!("{header}{plain}");
+        let err = analyze(text.as_bytes(), "f", &BTreeMap::new(), None).unwrap_err();
+        assert!(err.to_string().contains("encoding"), "{err}");
+        assert!(compare(plain.as_bytes(), text.as_bytes(), "f", &BTreeMap::new(), None).is_err());
+    }
+    for header in [
+        "# coding: UTF-8\n",
+        "\u{feff}# coding=utf-8\n",
+        "# coding=utf8\n",
+        "# comment\n# coding: utf_8\n",
+    ] {
+        let text = format!("{header}{plain}");
+        let diff = compare(plain.as_bytes(), text.as_bytes(), "f", &BTreeMap::new(), None).unwrap();
+        assert_eq!(diff["equivalent"], true);
+    }
+}
+
+#[test]
+fn unicode_surrogate_escapes_must_not_collapse_to_the_replacement_character() {
+    let replacement = br"def f(x): return '\ufffd' if x else ''";
+    for escaped in [r"\ud800", r"\uDFFF", r"\U0000dBa0", r"\U0000DFFF"] {
+        let source = format!("def f(x): return '{escaped}' if x else ''");
+        let err = analyze(source.as_bytes(), "f", &BTreeMap::new(), None).unwrap_err();
+        assert!(err.to_string().contains("surrogate"), "{err}");
+        assert!(compare(replacement, source.as_bytes(), "f", &BTreeMap::new(), None).is_err());
+    }
+    let raw = br"def f(x): return r'\ud800' if x else ''";
+    let escaped_slash = br"def f(x): return '\\ud800' if x else ''";
+    let result = compare(raw, escaped_slash, "f", &BTreeMap::new(), None).unwrap();
+    assert_eq!(result["equivalent"], true);
+    assert!(analyze(replacement, "f", &BTreeMap::new(), None).is_ok());
+    assert!(analyze(br"def f(): return '\U0001F600'", "f", &BTreeMap::new(), None).is_ok());
+}
