@@ -483,17 +483,11 @@ fn revision_edits(
     Ok(out)
 }
 
-pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String, Value)> {
-    let revision = store::resolve(db, rev)?;
-    let tree_id = numbering::revision_tree(db, &revision)?;
-    let tree = numbering::entries(db, &tree_id)?;
-    let key = store::path_key(config_path)?;
-    let (blob, data) = store::read_file(db, &revision, &key)?;
-    let config_json = parse_strict_json(&data, "duplicate key in JSON artifact")?;
-    let config = config_json
-        .as_object()
-        .ok_or_else(|| RvcsError::msg("expected an audit contract object"))?;
-
+/// The same adapter, seed and tool rules apply to planned edits and Git checks.
+pub(crate) fn execution_contract(
+    tree: &TreeMap,
+    config: &BTreeMap<String, StrictJson>,
+) -> Result<Value> {
     let allowed: HashSet<&str> = [
         "build",
         "runner",
@@ -549,7 +543,7 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
 
     if let Some(ref b) = build {
         // The build command itself runs before any artifact exists, so it must resolve now.
-        check_tools(std::iter::once(b[0].as_str()), &tree)?;
+        check_tools(std::iter::once(b[0].as_str()), tree)?;
     }
 
     let mut tools = vec![runner[0].clone()];
@@ -560,11 +554,8 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         tools.push(s[0].clone());
     }
     tools.extend(parse_strings(config.get("track_tools"), "track_tools")?);
-    let fingerprints = check_tools_with_build(
-        tools.iter().map(String::as_str),
-        &tree,
-        build.is_some(),
-    )?;
+    let fingerprints =
+        check_tools_with_build(tools.iter().map(String::as_str), tree, build.is_some())?;
 
     let seeds = parse_strings(config.get("discovery_seeds"), "discovery_seeds")?;
     if seeds.iter().any(|seed| !store::is_hex_range(seed, 32, 32)) {
@@ -581,13 +572,6 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
             .ok_or_else(|| RvcsError::msg("timeout_seconds must be a positive integer"))?,
     };
 
-    let alpha = rate_from_json(config.get("alpha"), "1/20", "alpha")?;
-    let epsilon = rate_from_json(config.get("epsilon"), "1/100", "epsilon")?;
-    let mixture = match config.get("mixture") {
-        None => Mixture::TwoPoint,
-        Some(value) => Mixture::parse(value.as_str().unwrap_or(""))?,
-    };
-
     let observer = config
         .get("observer")
         .and_then(|v| v.as_str())
@@ -600,6 +584,41 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
         .get("environment")
         .and_then(|v| v.as_str())
         .unwrap_or("local adapter environment");
+
+    let mut execution = json!({
+        "runner": runner,
+        "sampler": sampler,
+        "external_tools": fingerprints,
+        "timeout_seconds": timeout,
+        "discovery_seeds": seeds,
+        "observer": observer,
+        "workload": workload,
+        "environment": environment,
+    });
+    if let Some(b) = build {
+        execution["build"] = json!(b);
+    }
+    Ok(execution)
+}
+
+pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String, Value)> {
+    let revision = store::resolve(db, rev)?;
+    let tree_id = numbering::revision_tree(db, &revision)?;
+    let tree = numbering::entries(db, &tree_id)?;
+    let key = store::path_key(config_path)?;
+    let (blob, data) = store::read_file(db, &revision, &key)?;
+    let config_json = parse_strict_json(&data, "duplicate key in JSON artifact")?;
+    let config = config_json
+        .as_object()
+        .ok_or_else(|| RvcsError::msg("expected an audit contract object"))?;
+
+    let execution = execution_contract(&tree, config)?;
+    let alpha = rate_from_json(config.get("alpha"), "1/20", "alpha")?;
+    let epsilon = rate_from_json(config.get("epsilon"), "1/100", "epsilon")?;
+    let mixture = match config.get("mixture") {
+        None => Mixture::TwoPoint,
+        Some(value) => Mixture::parse(value.as_str().unwrap_or(""))?,
+    };
 
     store::with_transaction(db, true, || {
         let mut edits = Vec::new();
@@ -670,20 +689,12 @@ pub fn register(db: &Connection, rev: &str, config_path: &str) -> Result<(String
             "contract_path": key,
             "contract_blob": blob,
             "edits": edits,
-            "runner": runner,
-            "sampler": sampler,
-            "external_tools": fingerprints,
-            "timeout_seconds": timeout,
-            "discovery_seeds": seeds,
             "epsilon": rat_str(&epsilon),
             "family_alpha": rat_str(&alpha),
             "per_candidate_alpha": rat_str(&per_candidate_alpha),
-            "observer": observer,
-            "workload": workload,
-            "environment": environment,
         });
-        if let Some(b) = build {
-            plan["build"] = json!(b);
+        for (key, value) in execution.as_object().unwrap() {
+            plan[key] = value.clone();
         }
         // A plan without this field uses the two-point mixture, so existing plans and
         // contracts keep their IDs and their audit streams.

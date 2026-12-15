@@ -3,6 +3,9 @@ use std::io;
 
 #[derive(Debug)]
 pub enum RvcsError {
+    /// The check has already printed its decision, including any diagnostic.
+    Changed,
+    Unverified,
     Message(String),
     DiagramLimit(String),
     Io(io::Error),
@@ -30,6 +33,8 @@ impl RvcsError {
 impl fmt::Display for RvcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Changed => f.write_str("observed behavior changed"),
+            Self::Unverified => f.write_str("behavior could not be verified"),
             Self::Message(s) | Self::DiagramLimit(s) => f.write_str(s),
             Self::Io(e) => write!(f, "{e}"),
             Self::Sqlite(e) => write!(f, "{e}"),

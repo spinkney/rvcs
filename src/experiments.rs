@@ -319,7 +319,7 @@ impl<'a> Harness<'a> {
         Self::build_for_trees(db, plan, directory, &requested)
     }
 
-    fn build_for_trees(
+    pub(crate) fn build_for_trees(
         db: &Connection,
         plan: &'a Value,
         directory: &Path,
@@ -480,8 +480,21 @@ impl<'a> Harness<'a> {
 
     fn run_in_dir(&self, work: &Path, argv: &[String], input_data: &[u8]) -> Result<Observation> {
         let program = self.resolve_program(&argv[0])?;
-        let mut cmd = Command::new(&program);
-        cmd.args(&argv[1..])
+        Self::run_process(&program, &argv[1..], work, input_data, self.timeout)
+    }
+
+    pub(crate) fn run_process(
+        program: &Path,
+        args: &[String],
+        work: &Path,
+        input_data: &[u8],
+        timeout: Duration,
+    ) -> Result<Observation> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| RvcsError::msg("adapter timeout is too large"))?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -518,7 +531,6 @@ impl<'a> Harness<'a> {
         // streams have ended. A process it started can keep a stream open after it exits;
         // the observer cannot tell that from an adapter that is still writing, so the
         // registered deadline covers the whole observation.
-        let deadline = Instant::now() + self.timeout;
         let mut exited = false;
         let mut wait_error = None;
         let mut out = None;

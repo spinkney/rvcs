@@ -8,11 +8,13 @@ use std::thread;
 use rusqlite::Connection;
 
 use crate::error::{Result, RvcsError};
+use crate::json_util::encoded;
 use crate::numbering;
 use crate::store::{self, TreeEntry, TreeMap};
 
 fn run_git(work_dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
+        .arg("--no-replace-objects")
         .args(args)
         .current_dir(work_dir)
         .output()
@@ -22,6 +24,61 @@ fn run_git(work_dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         return Err(RvcsError::msg(format!("git {:?} failed: {}", args, diag.trim())));
     }
     Ok(out.stdout)
+}
+
+/// Resolve each ref once. All subsequent reads use the immutable commit ID.
+pub(crate) fn resolve_commit(repo: &Path, reference: &str) -> Result<String> {
+    resolve_id(repo, &format!("{reference}^{{commit}}"))
+}
+
+pub(crate) fn resolve_tree(repo: &Path, commit: &str) -> Result<String> {
+    resolve_id(repo, &format!("{commit}^{{tree}}"))
+}
+
+fn resolve_id(repo: &Path, spec: &str) -> Result<String> {
+    let raw = run_git(repo, &["rev-parse", "--verify", "--end-of-options", spec])?;
+    let id = String::from_utf8_lossy(&raw);
+    let id = id.trim();
+    if !matches!(id.len(), 40 | 64) || !store::is_hex_range(id, id.len(), id.len()) {
+        return Err(RvcsError::msg("invalid Git object ID"));
+    }
+    Ok(id.to_owned())
+}
+
+/// Read only the selected regular file. Unrelated symlinks and submodules need
+/// no checkout or interpretation when comparing a self-contained policy.
+pub(crate) fn read_blob(repo: &Path, tree: &str, path: &str) -> Result<(String, Vec<u8>)> {
+    let raw = run_git(
+        repo,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            "-z",
+            tree,
+            "--",
+            path,
+        ],
+    )?;
+    let record = raw
+        .strip_suffix(&[0])
+        .and_then(|b| std::str::from_utf8(b).ok());
+    let (meta, name) = record
+        .and_then(|s| s.split_once('\t'))
+        .ok_or_else(|| RvcsError::msg(format!("missing Git file {path:?} at {tree}")))?;
+    let mut parts = meta.split_whitespace();
+    if name != path
+        || !matches!(parts.next(), Some("100644" | "100755"))
+        || parts.next() != Some("blob")
+    {
+        return Err(RvcsError::msg(format!(
+            "expected a regular Git file at {tree}:{path}"
+        )));
+    }
+    let oid = parts
+        .next()
+        .ok_or_else(|| RvcsError::msg("missing Git blob ID"))?;
+    Ok((oid.to_owned(), run_git(repo, &["cat-file", "blob", oid])?))
 }
 
 pub fn import_revision(
@@ -40,17 +97,77 @@ pub fn import_revision(
     // Validate branch existence before running bulk git reads.
     let _ = store::tip(db, branch)?;
 
-    let rev_arg = format!("{git_rev}^{{commit}}");
-    let sha_raw = run_git(work_dir, &["rev-parse", "--verify", &rev_arg])?;
-    let commit_sha = String::from_utf8(sha_raw)
-        .map_err(|_| RvcsError::msg("non-UTF-8 commit hash from git"))?
-        .trim()
-        .to_string();
+    let commit_sha = resolve_commit(work_dir, git_rev)?;
 
     let subj_raw = run_git(work_dir, &["log", "-1", "--format=%s", &commit_sha])?;
     let subject = String::from_utf8_lossy(&subj_raw).trim().to_string();
 
-    let ls_raw = run_git(work_dir, &["ls-tree", "-r", "-z", &commit_sha])?;
+    let snapshot = read_snapshot(
+        work_dir,
+        &commit_sha,
+        SnapshotPolicy::Import { skip_unsupported },
+    )?;
+    let short = &commit_sha[..commit_sha.len().min(12)];
+    let default_msg = if subject.is_empty() {
+        format!("Import git {short}")
+    } else {
+        format!("Import git {short}: {subject}")
+    };
+    let commit_msg = message.unwrap_or(&default_msg);
+
+    store::with_transaction(db, true, || {
+        let parent = store::tip(db, branch)?;
+        let previous = store::snapshot(db, parent.as_deref())?;
+        let entries = snapshot.store_files(db)?;
+        if let Some(ref existing) = parent {
+            if entries == previous {
+                return Ok(existing.clone());
+            }
+        }
+        store::record_tree(db, branch, &entries, commit_msg, parent.as_deref(), None)
+    })
+}
+
+enum SnapshotPolicy {
+    Import { skip_unsupported: bool },
+    Check,
+}
+
+struct Snapshot {
+    files: Vec<(String, String, bool)>,
+    blobs: HashMap<String, Vec<u8>>,
+}
+
+impl Snapshot {
+    fn store_files(&self, db: &Connection) -> Result<TreeMap> {
+        let mut entries = TreeMap::new();
+        for (key, git_oid, executable) in &self.files {
+            let bytes = &self.blobs[git_oid];
+            let blob = store::put(db, "blob", bytes)?;
+            entries.insert(
+                key.clone(),
+                TreeEntry {
+                    blob,
+                    executable: *executable,
+                },
+            );
+        }
+        Ok(entries)
+    }
+}
+
+/// A case check must stage the entire Git tree. Never omit a file or create
+/// a history entry in the user's checkout.
+pub(crate) fn store_checked_tree(db: &Connection, repo: &Path, tree: &str) -> Result<String> {
+    let snapshot = read_snapshot(repo, tree, SnapshotPolicy::Check)?;
+    store::with_transaction(db, true, || {
+        let entries = snapshot.store_files(db)?;
+        store::put(db, "tree", &encoded(&store::tree_to_value(&entries)))
+    })
+}
+
+fn read_snapshot(work_dir: &Path, treeish: &str, policy: SnapshotPolicy) -> Result<Snapshot> {
+    let ls_raw = run_git(work_dir, &["ls-tree", "--full-tree", "-r", "-z", treeish])?;
     let mut staged_meta: Vec<(String, String, bool)> = Vec::new();
     let mut unique_oids: Vec<String> = Vec::new();
     let mut seen_oids: HashMap<String, usize> = HashMap::new();
@@ -68,6 +185,11 @@ pub fn import_revision(
             .map_err(|_| RvcsError::msg("non-UTF-8 path in Git tree"))?;
 
         if path_str == ".rvcs" || path_str.starts_with(".rvcs/") {
+            if matches!(policy, SnapshotPolicy::Check) {
+                return Err(RvcsError::msg(format!(
+                    "cannot stage reserved Git path {path_str:?}"
+                )));
+            }
             continue;
         }
 
@@ -80,11 +202,16 @@ pub fn import_revision(
             ("100644", "blob") => false,
             ("100755", "blob") => true,
             ("120000", _) | ("160000", _) => {
-                if skip_unsupported {
+                if matches!(
+                    policy,
+                    SnapshotPolicy::Import {
+                        skip_unsupported: true
+                    }
+                ) {
                     continue;
                 }
                 return Err(RvcsError::msg(format!(
-                    "unsupported Git entry {path_str:?} (mode {mode}); pass --skip-unsupported to omit symbolic links and submodules"
+                    "unsupported Git entry {path_str:?} (mode {mode})"
                 )));
             }
             _ => {
@@ -105,7 +232,7 @@ pub fn import_revision(
     let mut git_blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_oids.len());
     if !unique_oids.is_empty() {
         let mut child = Command::new("git")
-            .args(["cat-file", "--batch"])
+            .args(["--no-replace-objects", "cat-file", "--batch"])
             .current_dir(work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -163,35 +290,9 @@ pub fn import_revision(
         }
     }
 
-    let short = &commit_sha[..commit_sha.len().min(12)];
-    let default_msg = if subject.is_empty() {
-        format!("Import git {short}")
-    } else {
-        format!("Import git {short}: {subject}")
-    };
-    let commit_msg = message.unwrap_or(&default_msg);
-
-    store::with_transaction(db, true, || {
-        let parent = store::tip(db, branch)?;
-        let previous = store::snapshot(db, parent.as_deref())?;
-        let mut entries = TreeMap::new();
-        for (key, git_oid, executable) in &staged_meta {
-            let bytes = &git_blobs[git_oid];
-            let blob = store::put(db, "blob", bytes)?;
-            entries.insert(
-                key.clone(),
-                TreeEntry {
-                    blob,
-                    executable: *executable,
-                },
-            );
-        }
-        if let Some(ref existing) = parent {
-            if entries == previous {
-                return Ok(existing.clone());
-            }
-        }
-        store::record_tree(db, branch, &entries, commit_msg, parent.as_deref(), None)
+    Ok(Snapshot {
+        files: staged_meta,
+        blobs: git_blobs,
     })
 }
 

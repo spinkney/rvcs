@@ -5,7 +5,8 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::Signed;
 use rustpython_ast::Ranged;
 use rustpython_ast::{BoolOp, CmpOp, Constant, Expr, Mod, Operator, Stmt, UnaryOp};
-use rustpython_parser::{Mode, parse};
+use rustpython_parser::lexer::{LexicalError, LexicalErrorType, lex};
+use rustpython_parser::{Mode, Tok, parse, parse_tokens};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -400,11 +401,86 @@ fn parse_type_annotation(expr: &Expr) -> Option<ValueKind> {
 fn decode_python_source(raw: &[u8]) -> Result<String> {
     let s = std::str::from_utf8(raw)
         .map_err(|e| RvcsError::msg(format!("invalid UTF-8 in Python source: {e}")))?;
-    Ok(s.strip_prefix('\u{feff}').unwrap_or(s).to_string())
+    let bom = s.starts_with('\u{feff}');
+    let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+    let source = s.replace("\r\n", "\n").replace('\r', "\n");
+    // Python can select a different decoder even when the bytes are valid UTF-8.
+    for line in source.lines().take(2) {
+        let line = line.trim_start_matches([' ', '\t', '\x0c']);
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('#') {
+            break;
+        }
+        for (pos, _) in line.match_indices("coding") {
+            let Some(tail) = line[pos + "coding".len()..].strip_prefix([':', '=']) else {
+                continue;
+            };
+            let encoding = tail
+                .trim_start_matches([' ', '\t'])
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+                .next()
+                .unwrap_or_default();
+            match encoding.to_ascii_lowercase().as_str() {
+                "" | "utf-8" | "utf_8" => {}
+                "utf8" if !bom => {}
+                _ => {
+                    return Err(RvcsError::msg(format!(
+                        "unsupported source encoding {encoding:?}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(source)
+}
+
+// RustPython maps surrogate escapes to U+FFFD, which would merge distinct Python strings.
+// Inspect the token before the parser decodes it. An escaped backslash consumes both bytes.
+fn has_surrogate_escape(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        let width = match chars.next() {
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => continue,
+        };
+        if let Some(digits) = chars.as_str().get(..width)
+            && matches!(u32::from_str_radix(digits, 16), Ok(0xd800..=0xdfff))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// A binding anywhere in the function makes that name local on every path.
+fn collect_locals(body: &[Stmt], names: &mut HashSet<String>) {
+    for stmt in body {
+        match stmt {
+            Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    if let Expr::Name(n) = target {
+                        names.insert(identifier(n.id.as_str()));
+                    }
+                }
+            }
+            Stmt::If(branch) => {
+                collect_locals(&branch.body, names);
+                collect_locals(&branch.orelse, names);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ParsedFunction {
+    locals: HashSet<String>,
     params: Vec<(String, Option<ValueKind>)>,
     returns: Option<ValueKind>,
     body: Vec<Stmt>,
@@ -416,7 +492,21 @@ fn parse_module_functions(
     source: &str,
     target_name: &str,
 ) -> Result<(Vec<String>, ParsedFunction, ModuleDefs)> {
-    let parsed = parse(source, Mode::Module, "<rvcs-source>")
+    let tokens = lex(source, Mode::Module).map(|item| {
+        let (token, range) = item?;
+        if let Tok::String { value, kind, .. } = &token
+            && !kind.is_raw()
+            && !kind.is_any_bytes()
+            && has_surrogate_escape(value)
+        {
+            return Err(LexicalError::new(
+                LexicalErrorType::OtherError("unsupported Unicode surrogate escape".into()),
+                range.start(),
+            ));
+        }
+        Ok((token, range))
+    });
+    let parsed = parse_tokens(tokens, Mode::Module, "<rvcs-source>")
         .map_err(|e| RvcsError::msg(format!("syntax error: {e}")))?;
     let Mod::Module(module) = parsed else {
         return Err(RvcsError::msg("expected a Python module"));
@@ -513,9 +603,12 @@ fn parse_module_functions(
         if fn_name == normalized_target {
             target_ast_for_span = Some(func);
         }
+        let mut locals = seen_params;
+        collect_locals(&body, &mut locals);
         definitions.insert(
             fn_name,
             ParsedFunction {
+                locals,
                 params,
                 returns,
                 body,
@@ -712,7 +805,8 @@ impl<'a> Compiler<'a> {
                     ));
                 };
                 let callee_name = identifier(fn_ident.id.as_str());
-                if env.contains_key(&callee_name) {
+                let current = self.call_stack.last().expect("active function");
+                if self.defs[current].locals.contains(&callee_name) {
                     return Err(problem(
                         self.source,
                         node,
@@ -1553,11 +1647,64 @@ pub fn compare(
     probabilities: &BTreeMap<String, Rat>,
     workload: Option<&StrictJson>,
 ) -> Result<serde_json::Map<String, Value>> {
+    Ok(compare_with_tables(old_raw, new_raw, name, probabilities, workload, false)?.report)
+}
+
+pub(crate) struct Comparison {
+    pub report: serde_json::Map<String, Value>,
+    pub tables: Option<[TruthTable; 2]>,
+}
+
+/// The optional CPython check needs each predicted return, including off-support
+/// assignments. Store each literal once, indexed in lexicographic input order.
+#[derive(serde::Serialize)]
+pub(crate) struct TruthTable {
+    inputs: Vec<String>,
+    outcomes: Vec<Value>,
+    pub indices: Vec<usize>,
+}
+
+fn truth_table(d: &mut Diagram, result: &SymVal) -> Result<TruthTable> {
+    let n = d.names.len();
+    let cases = result.to_cases(d)?;
+    let outcomes: Vec<_> = cases.iter().map(|(a, _)| a.to_json()).collect();
+    let mut indices = Vec::with_capacity(1 << n);
+    let mut bits = vec![false; n];
+    for row in 0..(1usize << n) {
+        for (i, bit) in bits.iter_mut().enumerate() {
+            *bit = row & (1 << (n - 1 - i)) != 0;
+        }
+        let idx = cases
+            .iter()
+            .position(|(_, r)| d.evaluate_bits(*r, &bits))
+            .ok_or_else(|| RvcsError::msg("missing return in symbolic truth table"))?;
+        indices.push(idx);
+    }
+    Ok(TruthTable {
+        inputs: d.names.clone(),
+        outcomes,
+        indices,
+    })
+}
+
+pub(crate) fn compare_with_tables(
+    old_raw: &[u8],
+    new_raw: &[u8],
+    name: &str,
+    probabilities: &BTreeMap<String, Rat>,
+    workload: Option<&StrictJson>,
+    include_tables: bool,
+) -> Result<Comparison> {
     let old_source = decode_python_source(old_raw)?;
     let new_source = decode_python_source(new_raw)?;
     let norm_name = identifier(name);
     let (old_names, old_target, old_defs) = parse_module_functions(&old_source, &norm_name)?;
     let (new_names, new_target, new_defs) = parse_module_functions(&new_source, &norm_name)?;
+    if include_tables && old_names.len() > 16 {
+        return Err(RvcsError::msg(
+            "the CPython execution check supports at most 16 Boolean inputs",
+        ));
+    }
     if new_names != old_names {
         return Err(RvcsError::msg(format!(
             "input interfaces differ: {old_names:?} versus {new_names:?}"
@@ -1607,6 +1754,14 @@ pub fn compare(
         }
     }
 
+    let tables = if include_tables {
+        Some([
+            truth_table(&mut d, &old_val)?,
+            truth_table(&mut d, &new_val)?,
+        ])
+    } else {
+        None
+    };
     if old_kind == ValueKind::Bool && new_kind == ValueKind::Bool {
         let old_root = old_val.as_bool(&old_source, &old_target.body[0])?;
         let new_root = new_val.as_bool(&new_source, &new_target.body[0])?;
@@ -1632,7 +1787,7 @@ pub fn compare(
             json!(rat_str(&distribution.mass(&d, changed))),
         );
         report.insert("witness".to_string(), witness);
-        return Ok(report);
+        return Ok(Comparison { report, tables });
     }
 
     let old_cases = old_val.to_cases(&mut d)?;
@@ -1670,5 +1825,5 @@ pub fn compare(
         json!(rat_str(&distribution.mass(&d, changed))),
     );
     report.insert("witness".to_string(), witness);
-    Ok(report)
+    Ok(Comparison { report, tables })
 }
