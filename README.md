@@ -1,20 +1,65 @@
 # rvcs
 
-A local version-control and behavioral-evidence store for asking which parts of a program determine its observable output. A revision can carry reversible Gödel numbers for source, conditional independence measurements for instrumented code sites, and a two-sided anytime-valid audit for candidate simplifications. A separate symbolic backend verifies pure multi-function Python modules returning `bool`, `int`, or `str` literals across their full Boolean input domain.
+**Can I remove this code without changing the behavior I care about?** Commit the proposed removal on a branch, then tell `rvcs check` which behavior to compare. For example, if `router.py` contains the public entry point `route`, run
 
-## What it is for
+```sh
+rvcs check main HEAD --function router.py::route
+```
 
-`rvcs` sits alongside an existing Git repository as a verification and simplification harness, connecting empirical site tracing, exact decision-diagram proofs, and sequential statistical testing in one loop:
+This compares the typed return of `route` at two Git commits. For the [router example below](#end-to-end-git-workflow), deleting the masking helper and its intermediate calculations preserves the return on all 16 inputs. Changing `and` to `or` gives a counterexample.
 
-- **Locating redundant internal computations before editing.** `trace python` and `trace compile` resolve named code snippets or line numbers to SHA-256-pinned byte spans and aggregate observed runs into a finite trace law. `filtration` measures each site's conditional Doob energy given the remaining sites; zero last-reveal energy identifies branches or intermediate values that carry no additional information about the outcome on that workload.
-- **Proving equivalence and flag retirement for Python rule modules.** Routing, authorization, and feature-flag policies often factor logic across helpers and return action strings or integer status codes. `analyze` and `diff --function` inline non-recursive helpers in the same file, represent each return literal by its guard decision diagram, test all $2^d$ Boolean flag combinations without running Python, produce a concrete counterexample input whenever two commits disagree, and compute the exact minimum Bayes error $1-E_X[\max_y P(Y=y\mid X)]$ of dropping a flag under Bernoulli weights or a logged call histogram.
-- **Gating automated or multi-language code simplifications.** For compiled or arbitrary-language repositories where exhaustive symbolic verification is unavailable, `import-git` snapshots `main` and any number of candidate refactor branches into `.rvcs/store.db`. `plan` freezes all $K$ candidates under a family error budget $\alpha$, fingerprints the host toolchain, and optionally declares a once-per-tree `build` command. `audit --until-decided --jobs M` evaluates pre-committed seeds in parallel copy-on-write sandboxes, stopping broken edits early on the rejecting boundary ($p>\varepsilon$) and certifying surviving edits on the accepting boundary ($p<\varepsilon$). `proposal --patch` emits a unified diff ready for `git apply`.
+```text
+NO  The selected behavior changed.
+Git  ef8b5e269f28 -> f9ed043ce898
+router.py::route  16 assignments  symbolic  changed mass 1/4
+  Input {"noise":false,"signed":true,"urgent":false,"vip":true}  Return "standard" -> "expedite"
+```
 
-Its boundaries follow directly from those two models. `.rvcs/store.db` is a local evidence database with whole-file merges and no network transport, rather than a Git hosting replacement. Sequential audits certify risk relative to the registered input sampler and observer, so behaviors outside the sampler's support are invisible to black-box trials. Symbolic verification covers loop-free, side-effect-free Python over Boolean entry parameters (up to 128 inputs and 50,000 diagram nodes).
+Both arguments are Git revisions. The command reads committed files, ignores the index and working tree, and needs no `rvcs init`. Use repository-relative paths even from a subdirectory, or pass `--repo DIR` to point at another checkout. The candidate can be larger or smaller than the original. The check never applies an edit.
+
+## Choose the behavior
+
+| Command | What counts as a match |
+| --- | --- |
+| `rvcs check BASE CANDIDATE --function PATH::NAME` | The selected Python function returns the same type and value on **every** Boolean assignment. Repeat `--function` to require several entry points. |
+| `rvcs check BASE CANDIDATE --contract PATH --trusted` | Both revisions run successfully and emit identical stdout bytes on **every case listed in the base contract**. Other inputs remain untested. |
+
+The default `--function` check compares returns symbolically and requires `python3` (CPython) to compile both files without running them. It accepts [pure Python policies](#how-the-analysis-works) with the same ordered parameters in both revisions, same-file helpers and a homogeneous `bool`, `int` or `str` return. It compares up to 128 Boolean inputs within a 50,000-node decision diagram budget. `True` and `1` differ. Check other callers, logging and timing separately if they matter.
+
+Use `--prob vip=1/100` or `--workload calls.json` to weight the reported changes. The histogram comes from `BASE` and each selected function must accept its input list. An input with zero weight can still disprove equality. Add `--trusted` to also run both versions in CPython and check every predicted return against the interpreter. This extra check supports up to 16 inputs per function.
+
+For other languages or more complex behavior, commit a contract such as `cases.json` in `BASE` and run `rvcs check main HEAD --contract cases.json --trusted`.
+
+```json
+{
+  "runner": ["python3", "run.py"],
+  "discovery_seeds": [
+    "00000000000000000000000000000005",
+    "00000000000000000000000000000007"
+  ]
+}
+```
+
+Each seed is 32 lowercase hexadecimal digits followed by a newline on stdin. A [sampler](#audit-a-concrete-rewrite) can turn each seed into a fixture in the baseline tree. Each runner gets the same bytes in a fresh copy of its revision. Optional `build`, `track_tools` and `timeout_seconds` work as in an audit. Use a nonempty case list. The check ignores edit proposals, tolerances and sampling budgets. It stages regular Git files. Symlinks, submodules, tracked paths under the reserved `.rvcs` directory and filenames that collide on the local filesystem block the check.
+
+Use `--trusted` only when you trust **both revisions** and the commands they run. Processes inherit your local environment and permissions. Temporary directories provide fresh files, with no security isolation. The baseline fixes the command and cases. Each revision supplies its own copy of a script such as `run.py`. Review changes to the runner and make it deterministic. Include any effects you care about in stdout.
+
+## Use the result in a script
+
+| Exit | JSON `status` | Meaning |
+| --- | --- | --- |
+| 0 | `equivalent` | Every selected function matched over its full Boolean domain. |
+| 0 | `matched_cases` | Stdout matched on the listed cases only. |
+| 1 | `changed` | At least one input produced different results. The report includes a witness. |
+| 2 | `unverified` | The check could not establish an answer. Inspect the reason before proceeding. |
+
+Add `--json` for the resolved Git commit and tree IDs, scope and evidence. A missing file, unsupported function, exhausted diagram budget, CPython disagreement, failed build, timeout or failed runner blocks a pass. If one function has a verified counterexample and another is unsupported, the result is `changed` with both findings. Invalid command syntax also exits 2 and prints usage to stderr.
+
+Use `check` for a decision. The other commands store history and evidence in a local SQLite database. `trace` and `filtration` help select code to try removing. `analyze` identifies removable inputs. `diff --function` explains a change between stored revisions. `audit` tests a tolerated rate of disagreement under a registered input law. These commands can exit successfully even when they report a difference or an inconclusive audit.
 
 ## End-to-end Git workflow
 
-The script below creates a small Git repository with a baseline routing policy and two candidate simplification branches (`cand-valid` and `cand-buggy`), imports them into a separate `audit-store` directory so the Git working tree stays clean during inspection, runs all three checks, and applies the certified patch back to Git. It requires `rvcs`, `git`, and `python3` on `PATH`.
+The script creates two Git branches. You can stop after the first two `check` commands to review the good branch without setting up an evidence store. The remaining steps trace the policy, audit both branches and apply the single-file edit after an exact check. Run in a fresh directory with `rvcs`, `git` and `python3` on `PATH`.
 
 ```sh
 mkdir git-demo
@@ -50,7 +95,17 @@ bits = int(sys.stdin.readline(), 16)
 print(route(bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8)))
 EOF
 
-git add router.py run.py
+cat > cases.json <<'EOF'
+{
+  "runner": ["python3", "run.py"],
+  "discovery_seeds": [
+    "00000000000000000000000000000005",
+    "00000000000000000000000000000007"
+  ]
+}
+EOF
+
+git add router.py run.py cases.json
 git commit -m "Baseline router"
 
 git checkout -b cand-valid
@@ -72,6 +127,9 @@ def route(urgent: bool, vip: bool, signed: bool, noise: bool) -> str:
 EOF
 git commit -am "Over-broad expedite rule"
 git checkout main
+
+rvcs check main cand-valid --function router.py::route
+rvcs check main cand-valid --contract cases.json --trusted
 cd ..
 
 mkdir audit-store
@@ -123,12 +181,19 @@ plan=$(rvcs plan main contract.json --json | python3 -c 'import json,sys; print(
 rvcs audit "$plan" 1 --to 200 --until-decided
 rvcs audit "$plan" 2 --to 200 --until-decided
 
-# 4. Apply the certified candidate back onto the Git working tree
-rvcs proposal "$plan" 1 --patch | git -C ../git-demo apply
-git -C ../git-demo diff router.py
+# 4. Check the single-file removal before applying it to the clean baseline
+git -C ../git-demo diff --exit-code main &&
+    rvcs check main cand-valid --repo ../git-demo --function router.py::route --trusted &&
+    rvcs proposal "$plan" 1 --patch | git -C ../git-demo apply &&
+    git -C ../git-demo diff --exit-code cand-valid &&
+    git -C ../git-demo diff router.py
 ```
 
-In step 1, `filtration` reports `Residual variance 0` after `signed_guard` and `vip_gate`; both `same_tier` and `audit_crumb` score `0` ordered energy and `0` energy given all other sites despite varying across the workload (`overlap mass` `7/8` and `1`). In step 2, `analyze` marks `noise` removable across all 16 Boolean assignments and shrinks the body from 41 syntax nodes to 15; `diff --function` proves `cand-valid` equivalent on every assignment and catches `cand-buggy` changing `"standard"` to `"expedite"` on probability mass `1/4` (witness `{"noise": false, "signed": true, "urgent": false, "vip": true}`). In step 3, `audit --until-decided` certifies `cand-valid` as `"risk below tolerance under the registered law"` at trial 41 and halts `cand-buggy` early as `"risk above tolerance under the registered law"` with a replayable witness seed. Step 4 applies the `cand-valid` diff cleanly onto `../git-demo`.
+The exact check covers 16 inputs. The runner checks just two. From `git-demo`, run `rvcs check main cand-buggy --function router.py::route` to reproduce the counterexample above, or `rvcs check main cand-buggy --contract cases.json --trusted` to see the different output for seed `05` (padded to 32 digits). Both commands exit 1.
+
+The trace shows zero remaining variance after `signed_guard` and `vip_gate`. The later sites are candidates for removal. `analyze` finds that `noise` can be dropped from the body while preserving the signature. The exact comparison of the proposed edit establishes equality for `cand-valid` and finds a change on 4 of 16 assignments for `cand-buggy`.
+
+The audit uses a 10% tolerance for disagreement. It accepts the good edit at trial 41 and can reject the broken one early. Step 4 uses the exact check to decide whether to apply the demo patch and verifies the result against the candidate tree. In this example `router.py` is the only change. Review any other changes separately.
 
 ## Run the language-independent audit
 
@@ -249,11 +314,11 @@ The front end parses the committed file and symbolically evaluates a selected fu
 
 The rewrite search considers original subexpressions over the essential inputs and a Python expression reconstructed from the reduced diagram. It reparses each candidate and compares its diagram with the original. To qualify, a candidate must contain fewer expression and statement nodes. The search is heuristic about expression size. The equivalence check covers every Boolean assignment. A suggestion replaces the executable body and preserves the function's call signature.
 
-The observer is the homogeneous return value (`bool`, `int` or `str`) for built-in Boolean entry arguments. Pure Boolean functions emit the `rvcs/boolean-return/v1` report; integer- and string-returning functions represent each reachable outcome by its guard diagram and emit `rvcs/categorical-return/v1` with exact rational `output_distribution` weights and minimum categorical drop error $1-E_X[\max_y P(Y=y\mid X)]$. The accepted module consists of plain, undecorated function definitions and an optional docstring. Functions can call non-recursive helper functions defined in the same module (with positional or keyword arguments) and use local assignments, `bool`/`int`/`str` literals, unary `+`/`-` on integers, `not`, `and`, `or`, `&`, `|`, `^`, `==`, `!=`, conditional expressions, returning `if/else` blocks and returning guard clauses. The selected function and any called helper must return on every path. Names are compared in the NFKC form that Python gives identifiers, and reports use that form. Imports, external or recursive calls, loops, mutations and external effects fall outside this model. The analyzer reads committed bytes without executing project code. It reports an error if syntax falls outside the fragment or the diagram exceeds its budget. The prototype caps inputs at 128 and unique nonterminal nodes at 50,000. Decision diagrams can grow exponentially for an unfavorable function or variable order. [Bryant, 1986](https://doi.org/10.1109/TC.1986.1676819)
+The observer is the homogeneous return value (`bool`, `int` or `str`) for built-in Boolean entry arguments. Pure Boolean functions emit the `rvcs/boolean-return/v1` report; integer- and string-returning functions represent each reachable outcome by its guard diagram and emit `rvcs/categorical-return/v1` with exact rational `output_distribution` weights and minimum categorical drop error $1-E_X[\max_y P(Y=y\mid X)]$. The accepted module consists of plain, undecorated function definitions and an optional docstring. Functions can call non-recursive helper functions defined in the same module (with positional or keyword arguments) and use local assignments, `bool`/`int`/`str` literals, unary `+`/`-` on integers, `not`, `and`, `or`, `&`, `|`, `^`, `==`, `!=`, conditional expressions, returning `if/else` blocks and returning guard clauses. The selected function and any called helper must return on every path. Names are compared in the NFKC form that Python gives identifiers, and reports use that form. Imports, external or recursive calls, loops, mutations and external effects fall outside this model. The symbolic analyzer accepts UTF-8 source and rejects unsupported encoding declarations and Unicode surrogate escapes. It reads committed bytes without executing project code. It reports an error if syntax falls outside the fragment or the diagram exceeds its budget. The prototype caps inputs at 128 and unique nonterminal nodes at 50,000. Decision diagrams can grow exponentially for an unfavorable function or variable order. [Bryant, 1986](https://doi.org/10.1109/TC.1986.1676819)
 
 ## Working with history
 
-The repository is a single local SQLite database. SHA-256 identifies typed objects for file bytes, trees, commits and evidence. Evidence records name the committed blob and revision, observed function, input order, analysis model, probabilities and findings. Repeating an analysis on the same commit with the same probabilities yields the same evidence ID. Evidence can be added to a past revision without changing its commit ID.
+The following commands use an rvcs repository backed by a local SQLite database. SHA-256 identifies typed objects for file bytes, trees, commits and evidence. Evidence records name the committed blob and revision, observed function, input order, analysis model, probabilities and findings. Repeating an analysis on the same commit with the same probabilities yields the same evidence ID. Evidence can be added to a past revision without changing its commit ID.
 
 | Command | Effect |
 | --- | --- |
@@ -273,7 +338,7 @@ The repository is a single local SQLite database. SHA-256 identifies typed objec
 | `proposal PLAN EDIT [--path PATH] [--patch]` | Emit the candidate file bytes, multi-file manifest, or a `git apply`-compatible unified diff. |
 | `reports [REV]` or `evidence ID` | List evidence attached to a commit or display the recorded JSON. |
 
-Revision arguments accept a branch, a commit ID, an unambiguous ID prefix of at least eight hex digits, or first-parent expressions such as `main~2`. `HEAD` refers to `main`. Analysis and function diffs accept repeated `--prob NAME=P` flags. Unspecified inputs use $1/2$. Alternatively, `--workload PATH` reads a committed JSON histogram with ordered `inputs` and integer `counts` keyed by bit strings. A diff uses the workload from its newer argument (`NEW`). Evidence records identify the precise workload blob. Merges advance the selected branch atomically. Use `export` to materialize its tree. The current version covers local repositories and whole-file three-way merges. It requires a single best merge base and has no network transport.
+For these stored revisions, arguments accept a branch, a commit ID, an unambiguous ID prefix of at least eight hex digits, or first-parent expressions such as `main~2`. `HEAD` refers to `main`. Analysis and function diffs accept repeated `--prob NAME=P` flags. Unspecified inputs use $1/2$. Alternatively, `--workload PATH` reads a committed JSON histogram with ordered `inputs` and integer `counts` keyed by bit strings. A diff uses the workload from its newer argument (`NEW`). Evidence records identify the precise workload blob. Merges advance the selected branch atomically. Use `export` to materialize its tree. The current version covers local repositories and whole-file three-way merges. It requires a single best merge base and has no network transport.
 
 ## Extending the observable
 
@@ -283,4 +348,4 @@ For stateful programs, the revision contract must specify the observations calle
 
 ## Build and check the implementation
 
-From the project root, install the release binary with `cargo install --path .` and run the test suite with `cargo test`. The suite compares the symbolic results with independent truth-table calculations for **all 256 Boolean functions of three inputs**, checks synthesized expressions for equivalence across all assignments and exercises the CLI on fresh repositories. It includes a 64-input parity function, degenerate workload probabilities, immutable evidence, concurrent commits, rollback, merges and binary export.
+From the project root, install the release binary with `cargo install --locked --path .` and run the test suite with `cargo test --locked`. The suite compares the symbolic results with independent truth-table calculations for **all 256 Boolean functions of three inputs**, checks synthesized expressions for equivalence across all assignments and exercises the CLI on fresh repositories. It includes a 64-input parity function, degenerate workload probabilities, immutable evidence, concurrent commits, rollback, merges and binary export.
