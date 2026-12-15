@@ -799,7 +799,8 @@ fn helper_calls_respect_function_wide_local_bindings() {
         assert!(err.to_string().contains("local variable"), "{err}");
         assert!(compare(baseline, source.as_bytes(), "f", &BTreeMap::new(), None).is_err());
     }
-    let other_scope = b"def ident(x): return x\ndef g(): ident = False; return ident\ndef f(x): return ident(x)";
+    let other_scope =
+        b"def ident(x): return x\ndef g(): ident = False; return ident\ndef f(x): return ident(x)";
     let diff = compare(baseline, other_scope, "f", &BTreeMap::new(), None).unwrap();
     assert_eq!(diff["equivalent"], true);
 }
@@ -817,7 +818,16 @@ fn source_encoding_must_match_the_supported_decoder() {
         let text = format!("{header}{plain}");
         let err = analyze(text.as_bytes(), "f", &BTreeMap::new(), None).unwrap_err();
         assert!(err.to_string().contains("encoding"), "{err}");
-        assert!(compare(plain.as_bytes(), text.as_bytes(), "f", &BTreeMap::new(), None).is_err());
+        assert!(
+            compare(
+                plain.as_bytes(),
+                text.as_bytes(),
+                "f",
+                &BTreeMap::new(),
+                None
+            )
+            .is_err()
+        );
     }
     for header in [
         "# coding: UTF-8\n",
@@ -826,7 +836,14 @@ fn source_encoding_must_match_the_supported_decoder() {
         "# comment\n# coding: utf_8\n",
     ] {
         let text = format!("{header}{plain}");
-        let diff = compare(plain.as_bytes(), text.as_bytes(), "f", &BTreeMap::new(), None).unwrap();
+        let diff = compare(
+            plain.as_bytes(),
+            text.as_bytes(),
+            "f",
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(diff["equivalent"], true);
     }
 }
@@ -845,5 +862,13 @@ fn unicode_surrogate_escapes_must_not_collapse_to_the_replacement_character() {
     let result = compare(raw, escaped_slash, "f", &BTreeMap::new(), None).unwrap();
     assert_eq!(result["equivalent"], true);
     assert!(analyze(replacement, "f", &BTreeMap::new(), None).is_ok());
-    assert!(analyze(br"def f(): return '\U0001F600'", "f", &BTreeMap::new(), None).is_ok());
+    assert!(
+        analyze(
+            br"def f(): return '\U0001F600'",
+            "f",
+            &BTreeMap::new(),
+            None
+        )
+        .is_ok()
+    );
 }

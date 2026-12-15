@@ -449,10 +449,10 @@ fn has_surrogate_escape(text: &str) -> bool {
             Some('U') => 8,
             _ => continue,
         };
-        if let Some(digits) = chars.as_str().get(..width) {
-            if matches!(u32::from_str_radix(digits, 16), Ok(0xd800..=0xdfff)) {
-                return true;
-            }
+        if let Some(digits) = chars.as_str().get(..width)
+            && matches!(u32::from_str_radix(digits, 16), Ok(0xd800..=0xdfff))
+        {
+            return true;
         }
     }
     false
@@ -494,13 +494,15 @@ fn parse_module_functions(
 ) -> Result<(Vec<String>, ParsedFunction, ModuleDefs)> {
     let tokens = lex(source, Mode::Module).map(|item| {
         let (token, range) = item?;
-        if let Tok::String { value, kind, .. } = &token {
-            if !kind.is_raw() && !kind.is_any_bytes() && has_surrogate_escape(value) {
-                return Err(LexicalError::new(
-                    LexicalErrorType::OtherError("unsupported Unicode surrogate escape".into()),
-                    range.start(),
-                ));
-            }
+        if let Tok::String { value, kind, .. } = &token
+            && !kind.is_raw()
+            && !kind.is_any_bytes()
+            && has_surrogate_escape(value)
+        {
+            return Err(LexicalError::new(
+                LexicalErrorType::OtherError("unsupported Unicode surrogate escape".into()),
+                range.start(),
+            ));
         }
         Ok((token, range))
     });
@@ -1645,11 +1647,64 @@ pub fn compare(
     probabilities: &BTreeMap<String, Rat>,
     workload: Option<&StrictJson>,
 ) -> Result<serde_json::Map<String, Value>> {
+    Ok(compare_with_tables(old_raw, new_raw, name, probabilities, workload, false)?.report)
+}
+
+pub(crate) struct Comparison {
+    pub report: serde_json::Map<String, Value>,
+    pub tables: Option<[TruthTable; 2]>,
+}
+
+/// The optional CPython check needs each predicted return, including off-support
+/// assignments. Store each literal once, indexed in lexicographic input order.
+#[derive(serde::Serialize)]
+pub(crate) struct TruthTable {
+    inputs: Vec<String>,
+    outcomes: Vec<Value>,
+    pub indices: Vec<usize>,
+}
+
+fn truth_table(d: &mut Diagram, result: &SymVal) -> Result<TruthTable> {
+    let n = d.names.len();
+    let cases = result.to_cases(d)?;
+    let outcomes: Vec<_> = cases.iter().map(|(a, _)| a.to_json()).collect();
+    let mut indices = Vec::with_capacity(1 << n);
+    let mut bits = vec![false; n];
+    for row in 0..(1usize << n) {
+        for (i, bit) in bits.iter_mut().enumerate() {
+            *bit = row & (1 << (n - 1 - i)) != 0;
+        }
+        let idx = cases
+            .iter()
+            .position(|(_, r)| d.evaluate_bits(*r, &bits))
+            .ok_or_else(|| RvcsError::msg("missing return in symbolic truth table"))?;
+        indices.push(idx);
+    }
+    Ok(TruthTable {
+        inputs: d.names.clone(),
+        outcomes,
+        indices,
+    })
+}
+
+pub(crate) fn compare_with_tables(
+    old_raw: &[u8],
+    new_raw: &[u8],
+    name: &str,
+    probabilities: &BTreeMap<String, Rat>,
+    workload: Option<&StrictJson>,
+    include_tables: bool,
+) -> Result<Comparison> {
     let old_source = decode_python_source(old_raw)?;
     let new_source = decode_python_source(new_raw)?;
     let norm_name = identifier(name);
     let (old_names, old_target, old_defs) = parse_module_functions(&old_source, &norm_name)?;
     let (new_names, new_target, new_defs) = parse_module_functions(&new_source, &norm_name)?;
+    if include_tables && old_names.len() > 16 {
+        return Err(RvcsError::msg(
+            "the CPython execution check supports at most 16 Boolean inputs",
+        ));
+    }
     if new_names != old_names {
         return Err(RvcsError::msg(format!(
             "input interfaces differ: {old_names:?} versus {new_names:?}"
@@ -1699,6 +1754,14 @@ pub fn compare(
         }
     }
 
+    let tables = if include_tables {
+        Some([
+            truth_table(&mut d, &old_val)?,
+            truth_table(&mut d, &new_val)?,
+        ])
+    } else {
+        None
+    };
     if old_kind == ValueKind::Bool && new_kind == ValueKind::Bool {
         let old_root = old_val.as_bool(&old_source, &old_target.body[0])?;
         let new_root = new_val.as_bool(&new_source, &new_target.body[0])?;
@@ -1724,7 +1787,7 @@ pub fn compare(
             json!(rat_str(&distribution.mass(&d, changed))),
         );
         report.insert("witness".to_string(), witness);
-        return Ok(report);
+        return Ok(Comparison { report, tables });
     }
 
     let old_cases = old_val.to_cases(&mut d)?;
@@ -1762,5 +1825,5 @@ pub fn compare(
         json!(rat_str(&distribution.mass(&d, changed))),
     );
     report.insert("witness".to_string(), witness);
-    Ok(report)
+    Ok(Comparison { report, tables })
 }

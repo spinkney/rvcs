@@ -41,6 +41,10 @@ pub struct AnalysisOptions {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Check a proposed removal between two Git commits. Exit 0 on a match, 1 on a change,
+    /// or 2 when the check cannot establish an answer.
+    Check(crate::check::Options),
+
     /// create a local repository here
     Init,
 
@@ -265,7 +269,7 @@ macro_rules! outln {
     };
 }
 
-fn parse_target(spec: &str) -> Result<(String, String)> {
+pub(crate) fn parse_target(spec: &str) -> Result<(String, String)> {
     let Some((raw_path, name)) = spec.rsplit_once("::") else {
         return Err(RvcsError::msg("specify a function as PATH::FUNCTION"));
     };
@@ -275,7 +279,7 @@ fn parse_target(spec: &str) -> Result<(String, String)> {
     Ok((store::path_key(raw_path)?, semantics::identifier(name)))
 }
 
-fn parse_probabilities(items: &[String]) -> Result<BTreeMap<String, Rat>> {
+pub(crate) fn parse_probabilities(items: &[String]) -> Result<BTreeMap<String, Rat>> {
     let mut result = BTreeMap::new();
     for item in items {
         let Some((name, text)) = item.split_once('=') else {
@@ -339,7 +343,7 @@ fn format_witness_map(obj: &serde_json::Map<String, Value>) -> String {
     out
 }
 
-fn py_return_val(v: &Value) -> String {
+pub(crate) fn py_return_val(v: &Value) -> String {
     match v {
         Value::Bool(true) => "True".to_string(),
         Value::Bool(false) => "False".to_string(),
@@ -594,7 +598,7 @@ fn parse_edit_index(plan: &Value, index: i64) -> Result<usize> {
 
 fn run_repo_command(db: &Connection, root: &Path, cwd: &Path, command: Commands) -> Result<()> {
     match command {
-        Commands::Init | Commands::Decode => unreachable!(),
+        Commands::Init | Commands::Decode | Commands::Check(_) => unreachable!(),
         Commands::Commit {
             message,
             branch,
@@ -966,6 +970,7 @@ where
 {
     let cli = Cli::parse_from(argv);
     match cli.command {
+        Commands::Check(opts) => crate::check::run(&opts),
         Commands::Decode => {
             let mut input = String::new();
             io::stdin().read_to_string(&mut input)?;
@@ -991,6 +996,8 @@ where
 pub fn main_entry() -> i32 {
     match execute(std::env::args_os()) {
         Ok(()) => 0,
+        Err(RvcsError::Changed) => 1,
+        Err(RvcsError::Unverified) => 2,
         // Only standard output is written through a pipe that the other side may close.
         Err(RvcsError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => 0,
         Err(err) => {

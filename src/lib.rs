@@ -1,3 +1,4 @@
+mod check;
 pub mod cli;
 pub mod diagram;
 pub mod editplan;

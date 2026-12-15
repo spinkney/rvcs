@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -623,13 +623,22 @@ pub fn working_changes(
 
 pub fn write_tree(db: &Connection, tree: &TreeMap, stage: &Path) -> Result<()> {
     fs::create_dir(stage)?;
+    let mut directories = BTreeSet::new();
     for (key, entry) in tree {
         let clean = path_key(key)?;
         let path = stage.join(&clean);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        // Create each distinct path once. Case folding or Unicode normalization
+        // must not silently merge two directories or overwrite a file.
+        for (end, _) in clean.match_indices('/') {
+            let dir = &clean[..end];
+            if directories.insert(dir.to_owned()) {
+                fs::create_dir(stage.join(dir))
+                    .map_err(|e| RvcsError::msg(format!("could not stage {dir:?}: {e}")))?;
+            }
         }
-        fs::write(&path, get(db, &entry.blob, "blob")?)?;
+        let mut file = File::create_new(&path)
+            .map_err(|e| RvcsError::msg(format!("could not stage {clean:?}: {e}")))?;
+        file.write_all(&get(db, &entry.blob, "blob")?)?;
         let mode = if entry.executable { 0o755 } else { 0o644 };
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
     }
