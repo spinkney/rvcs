@@ -1,0 +1,28 @@
+[package]
+name = "cellpack"
+version = "0.1.0"
+edition = "2024"
+description = "Provable summary-only cell compression for wide tabular databases with Doob filtration bounds, Arithmetic Tensor Geometry diagnostics, optimal transport / minimax allocators, and rvcs martingale auditing."
+
+[[bin]]
+name = "cellpack"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+csv = "1.3"
+num-bigint = "0.4"
+num-rational = { version = "0.4", default-features = false, features = ["num-bigint", "num-bigint-std", "std"] }
+num-traits = "0.2"
+rand = "0.8"
+rand_chacha = "0.3"
+rayon = "1.10"
+rvcs = { path = ".." }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

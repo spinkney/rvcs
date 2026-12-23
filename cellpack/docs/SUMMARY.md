@@ -1,0 +1,122 @@
+# CellPack: Multi-Tier Compression, Aggregation, and Native Generative Modeling for Wide Tabular Data
+
+This document summarizes all six tiers implemented in `cellpack` and benchmarked on the `1,343,045 × 1,351` U.S. Census ACS PUMS household dataset (`245.92 MB` raw bit-packed, compiled into `145` native attributes: `141` categorical/refined-interval groups totaling `1,315` classes plus `4` continuous Hurdle Right-Censored Log-Normal targets `PINCP`, `HINCP`, `ELEP`, `VALP`).
+
+Full per-tier benchmark reports are archived in [docs/benchmarks/](benchmarks/):
+- [tier6c_bench.md](benchmarks/tier6c_bench.md) — Final Tier 6C (Stan Sum-to-Zero Subspace + Stan ICAR/BYM2 spatial geography + Stein-Sheppard + Newton-Laplace) vs. Tiers 1–6B
+- [tier6_bench.md](benchmarks/tier6_bench.md) — Tier 6A Direct Stan Tensor (`R=2048`, `k_min=500`) and Tier 6B Neural Flow Stan Tensor
+- [tier5_unified_bench.md](benchmarks/tier5_unified_bench.md) — Tier 5A-Unified (zero-cell global diffusion) and Tier 5B-Unified (`k_min`-cell SIMD mixture)
+- [arm1_inference_bench.md](benchmarks/arm1_inference_bench.md) & [arm2_cell_bench.md](benchmarks/arm2_cell_bench.md) — Parallel research arms behind Tier 5-Unified
+- [dae_bench.md](benchmarks/dae_bench.md) — Tier 5 v1 baseline
+- [diffusion_cell_bench.md](benchmarks/diffusion_cell_bench.md) — Tier 4 attribute-parallel masked-diffusion cells
+- [gp_cell_bench.md](benchmarks/gp_cell_bench.md) — Tiers 1–3B (cell marginals, rank-4 covariance, Latent-GP, Inducing-GP)
+- [theory_verification.md](benchmarks/theory_verification.md) — Theoretical bounds, partition duality, and martingale audit verification
+
+---
+
+## 1. Architecture Overview
+
+| Tier | Core Mechanism | Native Schema & Continuous Heads | Key Files |
+|---|---|---|---|
+| **Tier 1** | Pure-aware quantized cell 1-way marginals (`k_min` OT-Avg partition) | No (flat binary indicators) | `src/cell.rs`, `src/partition.rs` |
+| **Tier 2** | Tier 1 + pure-aware sparse `i8` rank-4 within-cell covariance | No | `src/cell.rs`, `src/bounds.rs` |
+| **Tier 3A** | Mixture of rank-4 Probit Latent-Gaussian GPs over `k_min` cells | No | `src/gp_cell.rs` |
+| **Tier 3B** | Inducing-point GP compressing along both rows and columns (`ov <= 0.05`) | No | `src/gp_cell.rs` |
+| **Tier 4** | Attribute-parallel masked-diffusion encoder + 1-step nonlinear decoder per cell | No | `src/diffusion_cell.rs` |
+| **Tier 5A-Unified** | Zero-cell global Diffusion Encoder (Premkumar & Lucioni 2026) with 16k QMC prior bank (`FastNullEncoderF32` NEON), 5.3 KB 1-way calibration, and ESS-gated FB-DMH | Yes (`NativeSchema`, Hurdle Right-Censored Log-Normal via `erfcx_f64`) | `src/dae_global.rs`, `src/dae_model.rs`, `python/dae_train/train.py` |
+| **Tier 5B-Unified** | Shared `FastSkip1Layer` decoder (`0.22 MB`) + `k_min` cell latent Gaussians (`r=12`, orthogonal residual jitter, Laplace tilting) + relative-aware overrides | Yes | `src/dae_cell.rs`, `src/dae_model.rs`, `python/dae_train/train.py` |
+| **Tier 6A / 6A-k500** | Zero-cell rank-`2,048` nonnegative Stan Sum-to-Zero Helmert CP Tensor (`w_r N >= 500` optional floor) with ARM64 NEON slice evaluation | Yes | `src/tensor_t6.rs`, `python/dae_train/train_tier6.py` |
+| **Tier 6B** | Zero-cell 4-step Heun continuous Neural Flow generator trained with 1/2/3/4-way Stan Helmert interaction tensor matching | Yes | `src/tensor_t6.rs`, `python/dae_train/train_tier6.py` |
+| **Tier 6C (+BYM2)** | `k_min`-cell pure-aware `sqrt-u8` marginals + exact cell Hurdle Log-Normal heads + variance-tempered Stan Contrast Subspace `V_stan` (`i8`) + per-cell `K × r_glob` factors `B_m` + **Stan ICAR/BYM2 spatial geography** (`STATE` + Sinkhorn-IPF `STATE × PUMA`) + Stein-Sheppard calibration + sparse loading overrides + `n_qe >= 5` Newton-Laplace tail tilting | Yes | `src/tensor_t6_cell.rs`, `src/geo_icar.rs` |
+
+---
+
+## 2. Full Comparison: Capabilities, Size, Accuracy, and Latency (`k_min = 500`)
+
+All rows except Tier 4\* use the exact Seed `202612` query suite (`120` 2-way, `120` 3-way, `80` 4-way, `60` `SUM(ELEP)` queries) on all `1,343,045` households (`M = 2,016` cells for partitioned methods). Tier 4\* was run on the earlier household query seed in [diffusion_cell_bench.md](benchmarks/diffusion_cell_bench.md).
+
+| Method | Cells / Floor | Size (MB) | Ratio | 2-way HH (Rel%) | 3-way HH (Rel%) | 4-way HH (Rel%) | `SUM(ELEP)` | `GROUP BY STATE` MAE | 3-way Lat | Native Sampling? |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Tier 1** Cell Marginals | 2,016 (`k=500`) | 2.54 | 96.7× | 1061.9 (8.31%) | 746.5 (12.90%) | 167.6 (11.19%) | 17.66% | — | 63.7 µs | No |
+| **Tier 2** `r=4` Cov | 2,016 (`k=500`) | 12.94 | 19.0× | 734.9 (6.22%) | 746.5 (12.90%) | 167.6 (11.19%) | 17.66% | — | 65.9 µs | No |
+| **Tier 3A** Latent-GP `r=4` | 2,016 (`k=500`) | 9.94 | 24.7× | 767.9 (6.49%) | 456.3 (8.42%) | **98.0** (7.10%) | 10.08% | — | 882 µs | No |
+| **Tier 3B** Inducing-GP | 2,016 (`k=500`) | **1.37** | **179.9×** | 1032.7 (7.98%) | 681.0 (12.78%) | 145.1 (9.53%) | 10.54% | — | 1,004 µs | No |
+| **Tier 4\*** Masked-Diff `r=6, ov≤.05` | 2,016 (`k=500`) | 2.04 | 120.3× | 2850.8 (13.19%)\* | 1632.4 (18.07%)\* | 252.5 (20.11%)\* | 9.66%\* | — | 17,148 µs | No |
+| **Tier 5A-Unified** Global dAE | **0 cells** | 6.13 | 40.1× | 1359.6 (6.43%) | 771.7 (13.66%) | 245.9 (21.70%) | 5.51% | 324.2 HHs (2.8 ms) | 5,299 µs | **Yes** (Uncond PF-ODE & Cond QMC/FB-DMH) |
+| **Tier 5B-Unified** dAE Cells `r=12` | 2,016 (`k=500`) | 4.33 | 56.8× | 826.9 (**4.39%**) | 413.6 (6.94%) | 129.2 (10.10%) | **4.60%** | 324.2 HHs (11.3 ms) | 7,282 µs | **Yes** (Uncond & Cond cell+Laplace) |
+| **Tier 6A** Direct Stan `R=2048` | **0 cells** | 2.70 | 91.2× | 1249.9 (7.62%) | 936.1 (16.37%) | 277.9 (17.75%) | 7.44% | 319.4 HHs (323 µs) | 79.4 µs | **Yes** (Uncond & Exact Bayes Cond) |
+| **Tier 6A-k500** Direct Stan `w_r N≥500` | **0 cells** (min 500) | 2.70 | 91.2× | 1421.0 (6.59%) | 816.6 (16.80%) | 310.3 (20.84%) | 6.70% | 271.7 HHs (**313 µs**) | **66.4 µs** | **Yes** (Uncond & Exact Bayes Cond) |
+| **Tier 6B** Neural Flow Stan | **0 cells** | 2.22 | 111.0× | 1847.1 (11.01%) | 1239.4 (20.96%) | 188.8 (17.89%) | 10.17% | 368.0 HHs (443 µs) | 156 µs | **Yes** (Continuous 4-step Flow Uncond & Cond) |
+| **Tier 6C-Compact** `K=64 r=6+2 +BYM2` | 2,016 (`k=500`) | 4.11 | 59.9× | 615.7 (5.60%) | 432.8 (8.34%) | 121.3 (7.58%) | 5.50% | 236.6 HHs (5.4 ms) | 344 µs | **Yes** (1-step cell + BYM2 + Hurdle LN) |
+| **Tier 6C-Balanced** `K=96 r=8 +BYM2` | 2,016 (`k=500`) | 4.73 | 52.0× | 624.0 (5.63%) | 374.2 (7.27%) | 129.2 (7.86%) | 5.34% | 213.2 HHs (7.5 ms) | 455 µs | **Yes** (1-step cell + BYM2 + Hurdle LN) |
+| **Tier 6C-High** `K=128 r=8 +BYM2+ov` | 2,016 (`k=500`) | 5.64 | 43.6× | **560.4** (5.40%) | **359.1 (6.83%)** | 110.9 (**6.99%**) | 5.08% | **200.5 HHs** (8.6 ms) | 529 µs | **Yes** (1-step cell + BYM2 + Hurdle LN) |
+| **Tier 6C-Flow** `Flow K=80 r=8+2 +BYM2` | 2,016 (`k=500`) | 4.76 | 51.7× | 771.9 (7.32%) | 405.7 (6.92%) | 151.3 (8.57%) | 6.03% | 250.2 HHs (7.7 ms) | 424 µs | **Yes** (1-step cell + BYM2 + Hurdle LN) |
+
+All Tier 5 and Tier 6 `GROUP BY STATE` queries satisfy exact sum conservation (`|total - sum(groups)| <= 1.4e-16`). On Tier 6C, the Stan BYM2/ICAR graph covers the 48 contiguous U.S. states plus DC (`109` Queen land-border edges, Riebler scaling `s_ICAR = 0.525021`, Empirical Bayes mean spatial mixing `rho = 0.72`) with Alaska and Hawaii as disconnected island singletons, plus `654` strictly `k_min`-compliant `(STATE, PUMA)` pairs (`N >= 500`) calibrated with 5-pass Sinkhorn/IPF prior-odds scaling.
+
+---
+
+## 3. Named Household Queries (`k_min = 500`)
+
+| Query | True | Tier 3A GP | Tier 5B-Unified | Tier 6A-k500 | 6C-Compact (`4.11 MB`) | 6C-Balanced (`4.73 MB`) | 6C-High (`5.64 MB`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 146,278 | 1.79% | 0.43% | **0.07%** | 2.35% | 2.02% | 1.31% |
+| `STATE_06 (CA) ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 14,829 | 2.03% | **0.78%** | 2.58% | 2.81% | 4.39% | 3.93% |
+| `STATE_48 (TX) ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 17,649 | 2.14% | **0.58%** | 2.91% | 1.72% | 2.85% | 2.51% |
+| `TEN_1 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 85,055 | 1.17% | 1.11% | 1.18% | 1.58% | 1.21% | **0.12%** |
+| `HFL_3 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 61,628 | 3.05% | 0.93% | 3.97% | 1.91% | 1.02% | **0.71%** |
+| `HINCP≥$100k ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 87,445 | 1.27% | 0.52% | 2.01% | 1.10% | 1.26% | **0.01%** |
+| `SUM(ELEP $/mo)` (`VEH_2 ∧ ELEP≥$200 ∧ MAR_1`) | $44.19M | 14.34% | 2.83% | 6.98% | **0.88%** | 1.34% | 2.26% |
+| `SUM(HINCP $/yr)` (`VEH_2 ∧ ELEP≥$200 ∧ MAR_1`) | $21.00B | 1.26% | 0.50% | **0.08%** | 1.48% | 2.01% | 1.20% |
+
+---
+
+## 4. Rare 5-Way / 6-Way Slice Stress Tests
+
+| Rare Slice | True | Tier 3A (`9.94 MB`) | Tier 5A Direct (`6.13 MB`) | Tier 5B (`4.33 MB`) | Tier 6A-k500 (`2.70 MB`) | Tier 6B (`2.22 MB`) | 6C-Balanced (`4.73 MB`) | 6C-High (`5.64 MB`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `CA PUMA_00700 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 125 | 77.6 (37.9%) | 22.9 (81.7%) | 10.8 (91.4%) | 60.0 (52.0%) | 54.8 (56.2%) | 85.2 (31.9%) | **87.2 (30.3%)** |
+| `TX PUMA_00100 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 138 | 219.7 (59.2%) | 115.2 (16.5%) | 173.6 (25.8%) | **141.1 (2.3%)** | 177.5 (28.6%) | 168.4 (22.0%) | 164.6 (19.2%) |
+| `CA ∧ VALP≥$1M ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ VEH_4 ∧ TEN_1` | 265 | 277.2 (4.6%) | 109.9 (58.5%) | **266.4 (0.5%)** | 373.1 (40.8%) | 69.8 (73.7%) | 259.3 (2.1%) | 253.7 (4.3%) |
+| `HI ∧ VALP≥$1M ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ MAR_1` | 80 | **67.5 (15.6%)** | 98.3 (22.8%) | 64.2 (19.7%) | 11.7 (85.3%) | 23.1 (71.1%) | 59.5 (25.6%) | 57.7 (27.9%) |
+| `AK ∧ VEH_3 ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ MAR_1` | 7 | 13.1 (86.8%) | 14.3 (104.5%) | 5.6 (20.4%) | **5.7 (18.9%)** | 5.5 (21.1%) | 9.3 (32.4%) | 9.1 (29.6%) |
+
+---
+
+## 5. Generative Sampling Fidelity
+
+Only Tiers 5 and 6 implement `sample_unconditional` and `sample_conditional` returning `NativePerson` records. Every method below achieved **100.00% structural validity** on 20,000 unconditional samples and **500/500 validity plus 500/500 exact predicate satisfaction** on conditional CA samples.
+
+### Unconditional (20,000 Samples)
+
+| Method | Fresh Continuous Latent? | Mean 1-Way Abs Err (1,351 cols) | Pairwise Cov RMSE (32 cols) | W1 `PINCP` | W1 `HINCP` | W1 `ELEP` | W1 `VALP` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Tier 5A-Unified** | Yes (PF-ODE) | 0.00333 | 0.00378 | $3,642 | $4,634 | $5.1/mo | $11,454 |
+| **Tier 5B-Unified** (PCA-Part) | Yes | 0.00282 | **0.00337** | $4,067 | $2,193 | $6.0/mo | $10,281 |
+| **Tier 5B-Unified** (dAE-Part) | Yes | 0.00291 | 0.00382 | **$727** | **$2,147** | $7.4/mo | **$9,232** |
+| **Tier 6A** Direct (`R=2048`) | No (2,048 atoms) | **0.00158** | 0.00788 | $4,923 | $7,879 | $9.1/mo | $21,926 |
+| **Tier 6A-k500** (`w_r N≥500`) | No (2,048 atoms) | 0.00183 | 0.00570 | $5,784 | $9,070 | $10.7/mo | $26,794 |
+| **Tier 6B** Flow (fresh `z_0`) | Yes (4-step Flow) | 0.00357 | 0.00942 | $1,440 | $2,772 | **$4.5/mo** | $12,152 |
+| **Tier 6B** Flow (4k bank) | Cached bank | 0.00165 | 0.00968 | $1,782 | $3,045 | $5.2/mo | $11,314 |
+| **Tier 6C-Compact** (`4.11 MB`) | Yes (within-cell `ξ`) | 0.00255 | 0.00814 | $2,113 | $2,765 | $5.8/mo | $10,315 |
+| **Tier 6C-Balanced** (`4.73 MB`) | Yes (within-cell `ξ`) | 0.00265 | 0.00779 | $1,966 | $3,323 | $6.4/mo | $10,475 |
+| **Tier 6C-High** (`5.64 MB`) | Yes (within-cell `ξ`) | 0.00252 | 0.00775 | $1,949 | $3,200 | $5.9/mo | $10,616 |
+| **Tier 6C-Flow** (`4.76 MB`) | Yes (within-cell `ξ`) | 0.00296 | 0.00661 | $2,551 | $4,227 | $5.9/mo | $12,779 |
+
+### Conditional CA Audit (`STATE=06 ∧ VEH=2 ∧ ELEP≥$200/mo ∧ MAR=1`, 500 Samples)
+
+| Method | `HINCP` Mean / Med (Cap%) | `ELEP` Mean / Med (Cap%) | `VALP` Mean / Med (Cap%) |
+|---|---:|---:|---:|
+| **Ground Truth (14,829 HHs)** | `$173,967 / $151,000 (14.9%)` | `$335.3 / $300.0 (9.7%)` | `$739,318 / $720,000 (19.8%)` |
+| **Tier 5A-Unified** | `$153,245 / $132,585 (9.2%)` | `$325.5 / $279.6 (5.6%)` | `$719,620 / $674,279 (14.8%)` |
+| **Tier 5B-Unified** | **`$170,786 / $155,832 (11.8%)`** | **`$343.7 / $304.3 (8.6%)`** | **`$746,029 / $733,151 (15.8%)`** |
+| **Tier 6A** Direct | `$176,684 / $158,742 (15.8%)` | `$353.4 / $317.1 (13.0%)` | `$693,600 / $644,524 (15.2%)` |
+| **Tier 6B** Flow | `$168,957 / $148,173 (11.8%)` | `$345.5 / $308.1 (7.6%)` | `$618,443 / $537,827 (11.2%)` |
+| **Tier 6C-Balanced** | **`$174,408 / $151,218 (9.0%)`** | `$345.9 / $315.5 (4.8%)` | `$704,070 / $669,567 (9.6%)` |
+| **Tier 6C-High** | `$171,162 / $150,892 (7.0%)` | `$353.9 / $333.9 (5.2%)` | `$674,685 / $636,531 (9.2%)` |
+
+---
+
+## 6. Reproducing the Analysis
+
+See [scripts/recreate_analysis.sh](../scripts/recreate_analysis.sh) for the complete reproducible pipeline covering ACS PUMS ingestion, Python MLX training (`Tier 5-Unified`, `Tier 6A`, `Tier 6A-k500`, `Tier 6B`), synthetic verification fixtures, `cargo test --release` (42/42 tests across 16 suites), and all Rust benchmark binaries.
