@@ -453,6 +453,8 @@ pub struct StanBym2GeoLayer {
     pub puma_entries: Vec<PumaParentEntry>,
     /// CSR offsets into `puma_entries` indexed by `puma_idx` (`len == n_pumas + 1`).
     pub puma_csr_off: Vec<usize>,
+    /// Per-state list of indices into `puma_entries` for O(deg(state)) hierarchical `PUMA | STATE` sampling (`0` disk bytes).
+    pub state_to_puma_entries: Vec<Vec<usize>>,
     /// Residual global rate of `puma_idx` outside `k_min`-compliant pairs (`len == n_pumas`, 0 disk bytes).
     pub puma_rem_rate: Vec<f32>,
 }
@@ -696,6 +698,7 @@ impl StanBym2GeoLayer {
 
         let mut puma_entries = Vec::with_capacity(raw_entries.len());
         let mut puma_csr_off = vec![0usize; n_pumas + 1];
+        let mut state_to_puma_entries = vec![Vec::<usize>::new(); n_states];
         for (si, pi, p_ps, p_jg, delta) in raw_entries {
             let mut d_i8 = vec![0i8; geo_k];
             let mut d_f32 = vec![0.0f32; geo_k];
@@ -708,6 +711,8 @@ impl StanBym2GeoLayer {
                 d_f32[k] = dq;
                 full_f32[k] = g_bym2_f32[(si as usize) * stan_k + k] + dq;
             }
+            let entry_idx = puma_entries.len();
+            state_to_puma_entries[si as usize].push(entry_idx);
             puma_entries.push(PumaParentEntry {
                 state_idx: si,
                 puma_idx: pi,
@@ -757,6 +762,7 @@ impl StanBym2GeoLayer {
             puma_scales,
             puma_entries,
             puma_csr_off,
+            state_to_puma_entries,
             puma_rem_rate,
         })
     }
@@ -791,6 +797,14 @@ impl StanBym2GeoLayer {
             return &[];
         }
         &self.puma_entries[self.puma_csr_off[puma_idx]..self.puma_csr_off[puma_idx + 1]]
+    }
+
+    #[inline]
+    pub fn puma_entries_for_state(&self, state_idx: usize) -> &[usize] {
+        if state_idx >= self.n_states {
+            return &[];
+        }
+        &self.state_to_puma_entries[state_idx]
     }
 
     /// Zero-disk-byte deterministic Sinkhorn / IPF prior-odds conservation calibration for all

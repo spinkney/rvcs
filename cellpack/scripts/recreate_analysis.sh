@@ -2,7 +2,7 @@
 # End-to-end reproduction script for CellPack (Tiers 1 through 6C + Stan ICAR/BYM2 geography).
 #
 # Usage:
-#   ./scripts/recreate_analysis.sh --tests-only       # Synthetic fixtures + 42 Rust release tests
+#   ./scripts/recreate_analysis.sh --tests-only       # Synthetic fixtures + 44 Rust release tests
 #   ./scripts/recreate_analysis.sh --benchmarks-only  # Run Rust benchmarks against existing data/ & out/ checkpoints
 #   ./scripts/recreate_analysis.sh --train-only       # Ingest PUMS (if needed) + train Tier 5-Unified & Tier 6 models
 #   ./scripts/recreate_analysis.sh --all              # Full pipeline: ingest -> train -> tests -> all benchmarks
@@ -61,7 +61,7 @@ run_synth_and_tests() {
     (cd "${PY_DIR}" && uv run python verify_synthetic.py)
     (cd "${PY_DIR}" && uv run python proto_helmert_tensor.py)
 
-    echo "[recreate] Running full Rust release test suite (42 tests across 16 suites)..."
+    echo "[recreate] Running full Rust release test suite (44 tests across 16 suites)..."
     (cd "${ROOT_DIR}" && cargo test --release)
 }
 
@@ -127,6 +127,9 @@ run_benchmarks() {
 
     echo "[recreate] Running Tier 6C rare-slice BYM2/ICAR ablation (--diag-rare)..."
     (cd "${ROOT_DIR}" && cargo run --release --example tier6c_bench -- --diag-rare)
+
+    echo "[recreate] Running Path C synthetic-bias & small-cell audit -> out/synth_bias_audit.md..."
+    (cd "${ROOT_DIR}" && cargo run --release --example synth_bias_audit)
 
     echo "[recreate] Done. Fresh reports written to ${ROOT_DIR}/out/*.md"
 }

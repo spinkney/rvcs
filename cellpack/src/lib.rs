@@ -20,5 +20,6 @@ pub mod report;
 pub mod simplex_bounds;
 pub mod sketch;
 pub mod synth;
+pub mod synth_audit;
 pub mod tensor_t6;
 pub mod tensor_t6_cell;

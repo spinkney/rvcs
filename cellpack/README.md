@@ -3,6 +3,7 @@
 Summary-only compression, exact SQL aggregation (`COUNT`, `SUM`, `AVG`, `GROUP BY`), and native-encoding generative modeling for wide mixed-type tabular datasets (benchmarked on `1,343,045 × 1,351` U.S. Census ACS PUMS households).
 
 - **Full method comparison & results:** [docs/SUMMARY.md](docs/SUMMARY.md)
+- **Path C synthetic-bias & small-cell audit:** [docs/benchmarks/synth_bias_audit.md](docs/benchmarks/synth_bias_audit.md)
 - **Archived benchmark tables:** [docs/benchmarks/](docs/benchmarks/)
 - **End-to-end reproduction script:** [scripts/recreate_analysis.sh](scripts/recreate_analysis.sh)
 - **Theory monograph:** [docs/theory_monograph.md](docs/theory_monograph.md)
@@ -10,7 +11,7 @@ Summary-only compression, exact SQL aggregation (`COUNT`, `SUM`, `AVG`, `GROUP B
 ## Quick Start
 
 ```bash
-# Run all 42 release tests across 16 test suites
+# Run all 44 release tests across 16 test suites
 cd cellpack
 cargo test --release
 

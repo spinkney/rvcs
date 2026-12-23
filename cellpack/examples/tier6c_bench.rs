@@ -406,6 +406,7 @@ fn main() -> Result<(), String> {
         geo_bym2_lambda: 2.0,
         geo_puma_prof_beta: 0.15,
         geo_puma_gamma: 1.0,
+        latent_t_df: 0.0,
     };
     let cfg_k80_r8_orth2 = StanResidualCellConfig {
         stan_subspace_dim: 80,

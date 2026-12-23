@@ -14,7 +14,7 @@ use cellpack::gp_cell::{GaussianQuadrature, norm_cdf, norm_inv};
 use cellpack::tensor_t6::StanTensorTable;
 use cellpack::tensor_t6_cell::{
     StanResidualCellConfig, StanResidualCellTable, bivariate_norm_cdf, eval_fast_norm_cdf_slice,
-    laplace_tilted_probit_prob,
+    laplace_tilted_probit_prob, student_t_cdf, student_t_inv,
 };
 
 #[test]
@@ -243,6 +243,7 @@ fn tier6c_cell_residual_blocks_recover_local_multiway_continuous_and_preserve_in
         geo_bym2_lambda: 8.0,
         geo_puma_prof_beta: 0.0,
         geo_puma_gamma: 0.0,
+        latent_t_df: 0.0,
     };
     let cfg_with_res = StanResidualCellConfig {
         stan_subspace_dim: 8,
@@ -669,6 +670,7 @@ fn laplace_tilted_probit_and_loading_override_recover_extreme_rare_tails() {
         geo_bym2_lambda: 8.0,
         geo_puma_prof_beta: 0.0,
         geo_puma_gamma: 0.0,
+        latent_t_df: 0.0,
     };
     let cfg_with_ov = StanResidualCellConfig {
         loading_ov_max_cols: 6,
@@ -774,4 +776,363 @@ fn stan_bym2_icar_us_graph_scaling_and_island_isolation_invariants() {
     graph.solve_cell_posterior(&prior_mu, &obs, &counts, &p_weights, &p_bym2, 8.0, &mut post_mu);
     let w_sum: f64 = (0..51).map(|i| p_weights[i] * post_mu[i]).sum();
     assert!(w_sum.abs() < 1e-12, "cell BYM2 sum-to-zero violated: w_sum={w_sum:.3e}");
+}
+
+#[test]
+fn path_a_student_t_quantile_refined_interval_ipf_and_cap_fidelity() {
+    // 1. Verify exact Student-t CDF/quantile roundtrip to < 1e-7 across df = 4, 8, 16!
+    for &df in &[4.0f64, 8.0, 16.0] {
+        for &p in &[1e-4, 0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 0.9999] {
+            let t = student_t_inv(p, df);
+            let p_back = student_t_cdf(t, df);
+            assert!(
+                (p_back - p).abs() < 1e-7,
+                "student_t roundtrip failed df={df} p={p}: t={t} p_back={p_back}"
+            );
+        }
+    }
+
+    // 2. Verify RefinedInterval exact IPF decoding (cumulative >= thresholds + NA) AND exact cell cap-mass
+    //    sampling (zero 100x tail collapse on >= 300 and exact right-censored cap rate!).
+    let mut rng = ChaCha8Rng::seed_from_u64(2026_0901);
+    let n = 3_000usize;
+    let num_cols = 10usize;
+    // Cols:
+    // 0: FLAG_A (binary)
+    // 1..=5: GASP_NA, GASP_ge_50, GASP_ge_100, GASP_ge_200, GASP_ge_300 (nested refined_interval!)
+    // 6..=9: VAL_NA, VAL_ge_250, VAL_ge_500, VAL_ge_800 (continuous target VAL with heavy 18% cap at 1.0!)
+    let names = [
+        ("FLAG", "A"),
+        ("GASP", "NA"),
+        ("GASP", ">=50"),
+        ("GASP", ">=100"),
+        ("GASP", ">=200"),
+        ("GASP", ">=300"),
+        ("VAL", "NA"),
+        ("VAL", ">=250"),
+        ("VAL", ">=500"),
+        ("VAL", ">=800"),
+    ];
+    let columns: Vec<ColumnMeta> = names
+        .iter()
+        .enumerate()
+        .map(|(id, &(ra, rv))| ColumnMeta {
+            id,
+            name: format!("{ra}_{rv}"),
+            raw_attribute: ra.into(),
+            raw_value: rv.into(),
+            subset_id: 0,
+        })
+        .collect();
+
+    let mut words = vec![0u64; n];
+    let mut y_val = vec![0.0f32; n];
+    let mut true_g300 = 0usize;
+    let mut true_cap = 0usize;
+    for r in 0..n {
+        let z = cellpack::native_schema::box_muller(&mut rng);
+        let mut w = 0u64;
+        if z > 0.0 {
+            w |= 1u64 << 0;
+        }
+        // RefinedInterval GASP correlated with z:
+        let u_g = norm_cdf(0.75 * z + 0.66 * cellpack::native_schema::box_muller(&mut rng));
+        if u_g < 0.15 {
+            w |= 1u64 << 1; // GASP_NA (15%)
+        } else {
+            if u_g >= 0.40 { w |= 1u64 << 2; }
+            if u_g >= 0.62 { w |= 1u64 << 3; }
+            if u_g >= 0.80 { w |= 1u64 << 4; }
+            if u_g >= 0.90 {
+                w |= 1u64 << 5; // GASP >= 300 (10%!)
+                true_g300 += 1;
+            }
+        }
+        // Continuous target VAL with 18% right-censored point mass at cap = 1.0 ($1000)
+        let u_v = norm_cdf(0.80 * z + 0.60 * cellpack::native_schema::box_muller(&mut rng));
+        let yv = if u_v < 0.10 {
+            w |= 1u64 << 6;
+            0.0
+        } else if u_v >= 0.82 {
+            true_cap += 1;
+            1.0
+        } else {
+            (0.05 + (u_v - 0.10) * 1.25).clamp(0.05, 0.98)
+        };
+        if yv >= 0.25 { w |= 1u64 << 7; }
+        if yv >= 0.50 { w |= 1u64 << 8; }
+        if yv >= 0.80 { w |= 1u64 << 9; }
+        words[r] = w;
+        y_val[r] = yv as f32;
+    }
+
+    let table = BitTable {
+        name: "path_a_ipf_cap".into(),
+        num_rows: n,
+        num_cols,
+        words_per_row: 1,
+        subsets: vec![SubsetMeta { id: 0, name: "all".into(), description: "all".into(), col_start: 0, col_end: num_cols }],
+        columns,
+        excluded_identifiers: vec![],
+        target_meta: vec![TargetMeta { id: 0, name: "VAL".into(), min_val: 0.0, max_val: 1000.0 }],
+        words,
+        targets: vec![y_val],
+    };
+    let schema = NativeSchema::from_bittable(&table).unwrap();
+    let r_atoms = 8usize;
+    let weights = vec![1.0f32 / r_atoms as f32; r_atoms];
+    let mut cat_probs_col = vec![0.0f32; schema.total_cat_classes * r_atoms];
+    for (cp, &ai) in schema.cat_attr_indices.iter().enumerate() {
+        let k = schema.attributes[ai].num_classes;
+        let off = schema.cat_class_offsets[cp];
+        for s in 0..k {
+            for r_i in 0..r_atoms {
+                let jitter = if (s + r_i) % 2 == 0 { 1.3 } else { 0.7 };
+                cat_probs_col[(off + s) * r_atoms + r_i] = (jitter / k as f64) as f32;
+            }
+        }
+    }
+    let cont_dists = vec![vec![
+        HurdleLogNormalMix {
+            has_neg: false,
+            pi_zero: 0.1,
+            pi_pos: 0.9,
+            pi_neg: 0.0,
+            weights: [0.5, 0.5],
+            mu: [-1.0, -0.2],
+            sigma: [0.5, 0.5],
+        };
+        r_atoms
+    ]];
+    let base = Arc::new(StanTensorTable {
+        kind: "direct_stan_tensor".into(),
+        schema: schema.clone(),
+        config: serde_json::json!({}),
+        metrics: serde_json::json!({}),
+        rank_r: r_atoms,
+        weights_f64: weights.iter().map(|&w| w as f64).collect(),
+        weights,
+        cat_probs_col,
+        cont_dists,
+        target_scales: vec![1.0],
+        global_col_logit_cal: vec![0.0; num_cols],
+        global_col_means: table.col_means().into_iter().map(|v| v as f32).collect(),
+        global_target_means: vec![0.5],
+        cat_class_priors: vec![1.0 / schema.total_cat_classes.max(1) as f32; schema.total_cat_classes],
+        payload_compressed_bytes: 512,
+        flow_generator: None,
+    });
+    let part = cellpack::partition::PartitionResult {
+        cells: vec![(0..n).collect()],
+        diagnostics: cellpack::partition::PartitionDiagnostics {
+            method: "single".into(),
+            num_cells: 1,
+            min_cell_size: n,
+            max_cell_size: n,
+            sketch_primal_sse: 0.0,
+            sketch_dual_lb: None,
+            duality_gap_abs: None,
+            duality_gap_rel: None,
+            max_cell_radius: 0.0,
+            mwu_rounds_max_bound: vec![],
+        },
+    };
+    let cfg = StanResidualCellConfig {
+        stan_subspace_dim: 6,
+        glob_res_rank: 3,
+        enable_bym2_geo: false,
+        ..StanResidualCellConfig::default()
+    };
+    let t6c = StanResidualCellTable::build(&table, &part, base, cfg).unwrap();
+
+    // Sample 4,000 unconditional people: verify GASP >= 300 (~10%, NOT 0.05%!) and VAL == cap (~18%)!
+    let n_s = 4_000usize;
+    let mut g300_s = 0usize;
+    let mut cap_s = 0usize;
+    for _ in 0..n_s {
+        let p = t6c.sample_unconditional(&mut rng);
+        assert!(p.verify_encoding_invariants(&schema));
+        let bw = p.to_bit_words(&schema);
+        if ((bw[0] >> 5) & 1) != 0 {
+            g300_s += 1;
+        }
+        if p.cont_values_norm[0] >= 1.0 - 1e-5 {
+            cap_s += 1;
+        }
+    }
+    let p_g300_true = true_g300 as f64 / n as f64;
+    let p_g300_syn = g300_s as f64 / n_s as f64;
+    let p_cap_true = true_cap as f64 / n as f64;
+    let p_cap_syn = cap_s as f64 / n_s as f64;
+    assert!(
+        (p_g300_syn - p_g300_true).abs() < 0.025,
+        "RefinedInterval IPF tail GASP>=300 drifted: true={p_g300_true:.4} syn={p_g300_syn:.4}"
+    );
+    assert!(
+        (p_cap_syn - p_cap_true).abs() < 0.025,
+        "Exact cell cap-mass drifted: true={p_cap_true:.4} syn={p_cap_syn:.4}"
+    );
+
+    // Conditional Newton-Laplace SIR sampling: `FLAG_A == 1 AND GASP_ge_200 == 1` must produce
+    // strictly valid, non-degenerate continuous VAL draws heavily shifted toward the upper tail!
+    let cond_samples = t6c.sample_conditional(&[(0, false), (4, false)], 400, &mut rng);
+    assert_eq!(cond_samples.len(), 400);
+    let mut uniq_vals = std::collections::HashSet::new();
+    let mut mean_val = 0.0f64;
+    for p in &cond_samples {
+        assert!(p.verify_encoding_invariants(&schema));
+        let bw = p.to_bit_words(&schema);
+        assert_eq!((bw[0] >> 0) & 1, 1);
+        assert_eq!((bw[0] >> 4) & 1, 1);
+        mean_val += p.cont_values_norm[0];
+        uniq_vals.insert((p.cont_values_norm[0] * 10_000.0).round() as i64);
+    }
+    mean_val /= 400.0;
+    assert!(uniq_vals.len() > 80, "expected continuous non-collapsed VAL draws, got {} unique", uniq_vals.len());
+    assert!(mean_val > 0.65, "expected conditional high-GASP VAL mean > 0.65, got {mean_val:.3}");
+}
+
+#[test]
+fn path_a_hierarchical_state_puma_sampling_produces_zero_invalid_pairs() {
+    // Construct a 12-US-state (contiguous West + Southeast cluster) + 4-PUMA synthetic dataset where
+    // each state owns a disjoint valid PUMA (`~160` rows >= `k_min_eff = 100`) inside a mixed-state cell!
+    let fips = ["01", "04", "06", "08", "12", "13", "28", "32", "35", "41", "47", "49"];
+    let pumas = ["00100", "00200", "00300", "00400"];
+    let mut columns = Vec::new();
+    for &st in &fips {
+        columns.push(ColumnMeta {
+            id: columns.len(),
+            name: format!("STATE_{st}"),
+            raw_attribute: "STATE".into(),
+            raw_value: st.into(),
+            subset_id: 0,
+        });
+    }
+    for &pu in &pumas {
+        columns.push(ColumnMeta {
+            id: columns.len(),
+            name: format!("PUMA_{pu}"),
+            raw_attribute: "PUMA".into(),
+            raw_value: pu.into(),
+            subset_id: 0,
+        });
+    }
+    for j in 0..4 {
+        columns.push(ColumnMeta {
+            id: columns.len(),
+            name: format!("FEAT_{j}"),
+            raw_attribute: format!("F{j}"),
+            raw_value: "1".into(),
+            subset_id: 0,
+        });
+    }
+    let num_cols = columns.len(); // 20
+    let n = 2_400usize;
+    let mut words = vec![0u64; n];
+    let mut rng = ChaCha8Rng::seed_from_u64(4242);
+    // Valid pairs: state `si` ONLY ever has `pi = si % 4` (or __OTHER__ 20% of the time)!
+    for r in 0..n {
+        let si = r % fips.len();
+        let mut w = 1u64 << si;
+        if rng.gen_range(0.0..1.0) < 0.80 {
+            let pi = si % pumas.len();
+            w |= 1u64 << (fips.len() + pi);
+        }
+        // Correlate FEAT with state parity
+        for j in 0..4 {
+            let p_on = if (si + j) % 2 == 0 { 0.75 } else { 0.25 };
+            if rng.gen_range(0.0..1.0) < p_on {
+                w |= 1u64 << (fips.len() + pumas.len() + j);
+            }
+        }
+        words[r] = w;
+    }
+
+    let table = BitTable {
+        name: "path_a_geo_sp".into(),
+        num_rows: n,
+        num_cols,
+        words_per_row: 1,
+        subsets: vec![SubsetMeta { id: 0, name: "all".into(), description: "all".into(), col_start: 0, col_end: num_cols }],
+        columns,
+        excluded_identifiers: vec![],
+        target_meta: vec![],
+        words,
+        targets: vec![],
+    };
+    let schema = NativeSchema::from_bittable(&table).unwrap();
+    let r_atoms = 16usize;
+    let weights = vec![1.0f32 / r_atoms as f32; r_atoms];
+    let mut cat_probs_col = vec![0.0f32; schema.total_cat_classes * r_atoms];
+    for (cp, &ai) in schema.cat_attr_indices.iter().enumerate() {
+        let k = schema.attributes[ai].num_classes;
+        let off = schema.cat_class_offsets[cp];
+        for s in 0..k {
+            for r_i in 0..r_atoms {
+                let jitter = if (s + r_i) % 3 == 0 { 1.4 } else { 0.8 };
+                cat_probs_col[(off + s) * r_atoms + r_i] = (jitter / k as f64) as f32;
+            }
+        }
+    }
+    let base = Arc::new(StanTensorTable {
+        kind: "direct_stan_tensor".into(),
+        schema: schema.clone(),
+        config: serde_json::json!({}),
+        metrics: serde_json::json!({}),
+        rank_r: r_atoms,
+        weights_f64: weights.iter().map(|&w| w as f64).collect(),
+        weights,
+        cat_probs_col,
+        cont_dists: vec![],
+        target_scales: vec![],
+        global_col_logit_cal: vec![0.0; num_cols],
+        global_col_means: table.col_means().into_iter().map(|v| v as f32).collect(),
+        global_target_means: vec![],
+        cat_class_priors: vec![1.0 / schema.total_cat_classes.max(1) as f32; schema.total_cat_classes],
+        payload_compressed_bytes: 512,
+        flow_generator: None,
+    });
+    // Two mixed-state cells (size 100 and 2,300 -> `k_min_eff = 100 <= 160` per valid `(STATE, PUMA)` pair!)
+    let part = cellpack::partition::PartitionResult {
+        cells: vec![(0..100).collect(), (100..n).collect()],
+        diagnostics: cellpack::partition::PartitionDiagnostics {
+            method: "mixed".into(),
+            num_cells: 2,
+            min_cell_size: 100,
+            max_cell_size: n - 100,
+            sketch_primal_sse: 0.0,
+            sketch_dual_lb: None,
+            duality_gap_abs: None,
+            duality_gap_rel: None,
+            max_cell_radius: 0.0,
+            mwu_rounds_max_bound: vec![],
+        },
+    };
+    let cfg = StanResidualCellConfig {
+        stan_subspace_dim: 12,
+        glob_res_rank: 4,
+        enable_bym2_geo: true,
+        geo_max_cell_states: 8,
+        ..StanResidualCellConfig::default()
+    };
+    let t6c = StanResidualCellTable::build(&table, &part, base, cfg).unwrap();
+    assert!(t6c.geo.is_some(), "expected StanBym2GeoLayer to activate on 12 US states");
+
+    let mut invalid = 0usize;
+    let mut with_puma = 0usize;
+    for _ in 0..2_000 {
+        let p = t6c.sample_unconditional(&mut rng);
+        assert!(p.verify_encoding_invariants(&schema));
+        let bw = p.to_bit_words(&schema);
+        let si_opt = (0..fips.len()).find(|&si| ((bw[0] >> si) & 1) != 0);
+        let pi_opt = (0..pumas.len()).find(|&pi| ((bw[0] >> (fips.len() + pi)) & 1) != 0);
+        if let (Some(si), Some(pi)) = (si_opt, pi_opt) {
+            with_puma += 1;
+            if pi != si % pumas.len() {
+                invalid += 1;
+            }
+        }
+    }
+    assert!(with_puma > 1_200, "expected most samples to draw valid explicit PUMA, got {with_puma}");
+    assert_eq!(invalid, 0, "hierarchical STATE->PUMA sampler produced {invalid} invalid pairs!");
 }
