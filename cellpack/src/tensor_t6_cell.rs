@@ -313,7 +313,7 @@ impl StanResidualCell {
 /// Disjoint atomic partition of a continuous target `{neg} U {zero} U (0, 1) U {cap=1.0}`
 /// induced by `attr.col_domains` (`0` disk bytes, precomputed once per schema!).
 #[derive(Debug, Clone)]
-enum ContBucketKind {
+pub(crate) enum ContBucketKind {
     Neg,
     Zero,
     Interior { lo: f64, hi: f64 },
@@ -321,21 +321,21 @@ enum ContBucketKind {
 }
 
 #[derive(Debug, Clone)]
-struct ContAtomicBucket {
-    kind: ContBucketKind,
-    rep_y: f64,
+pub(crate) struct ContAtomicBucket {
+    pub(crate) kind: ContBucketKind,
+    pub(crate) rep_y: f64,
 }
 
 #[derive(Debug, Clone)]
-struct ContAtomicPartition {
-    buckets: Vec<ContAtomicBucket>,
-    cap_bucket_idx: usize,
+pub(crate) struct ContAtomicPartition {
+    pub(crate) buckets: Vec<ContAtomicBucket>,
+    pub(crate) cap_bucket_idx: usize,
     /// `(col_id, bucket_bitmask)` for each `dom` in `attr.col_domains`.
-    col_masks: Vec<(usize, u64)>,
+    pub(crate) col_masks: Vec<(usize, u64)>,
 }
 
 impl ContAtomicPartition {
-    fn from_attr(attr: &NativeAttribute) -> Self {
+    pub(crate) fn from_attr(attr: &NativeAttribute) -> Self {
         let mut cuts = vec![0.0f64, 1.0f64];
         for dom in &attr.col_domains {
             for &(lo, hi) in &dom.intervals {
@@ -5728,11 +5728,11 @@ fn solve_precision_kl_simplex(probs: &mut [f64], rhos: &[f64]) {
 /// bi-implication, exact complement `c_a <=> !col_b`, or exact full partition `sum P(imp) == P(col_b)`
 /// and `sum P(exc) == 1 - P(col_b)`), guaranteeing ZERO 1-way drift and ZERO spurious cross-correlations!
 #[derive(Debug, Clone)]
-struct ColParentRule {
-    imp_cols: Vec<usize>,
-    exc_cols: Vec<usize>,
-    exact_complement_col: Option<usize>,
-    exact_equiv_col: Option<usize>,
+pub(crate) struct ColParentRule {
+    pub(crate) imp_cols: Vec<usize>,
+    pub(crate) exc_cols: Vec<usize>,
+    pub(crate) exact_complement_col: Option<usize>,
+    pub(crate) exact_equiv_col: Option<usize>,
 }
 
 /// Exact `k_min`-compliant global structural implication & exclusion graph (`~2 KB`, schema-general).
@@ -5741,31 +5741,31 @@ struct ColParentRule {
 /// 2. Exact cross-attribute skip-pattern implications & exclusions (e.g., `WATFP_3 <=> !WATP_NA`,
 ///    `GASFP_4 <=> !GASP_NA`, `JWTRNS_01 => !JWRIP_NA`, `ANC_2 => ANC2P_999`, `SEX_1 => PAOC_NA`)
 #[derive(Debug, Clone)]
-struct StructuralGraph {
-    decode_order: Vec<usize>,
+pub(crate) struct StructuralGraph {
+    pub(crate) decode_order: Vec<usize>,
     /// Indexed by `child_cat_pos`: `Some((parent_cat_pos, state_map))` where `state_map[s] == t`.
-    func_parent: Vec<Option<(usize, Vec<u16>)>>,
+    pub(crate) func_parent: Vec<Option<(usize, Vec<u16>)>>,
     /// Indexed by `col_b` (`0..num_cols`): parent-attribute rules ordered by descending coverage.
-    col_rules: Vec<Vec<ColParentRule>>,
+    pub(crate) col_rules: Vec<Vec<ColParentRule>>,
     /// Verified 0-exception mutual-exclusion column pairs `(min(a,b), max(a,b))` for `compile_plan`.
-    excl_pairs: HashSet<(u16, u16)>,
+    pub(crate) excl_pairs: HashSet<(u16, u16)>,
     /// Verified 0-exception implication column pairs `(a, b)` meaning `a => b` for `compile_plan`.
-    imp_pairs: HashSet<(u16, u16)>,
+    pub(crate) imp_pairs: HashSet<(u16, u16)>,
 }
 
 impl StructuralGraph {
     #[inline]
-    fn is_excluded(&self, a: usize, b: usize) -> bool {
+    pub(crate) fn is_excluded(&self, a: usize, b: usize) -> bool {
         let key = if a < b { (a as u16, b as u16) } else { (b as u16, a as u16) };
         self.excl_pairs.contains(&key)
     }
 
     #[inline]
-    fn is_implied(&self, a: usize, b: usize) -> bool {
+    pub(crate) fn is_implied(&self, a: usize, b: usize) -> bool {
         self.imp_pairs.contains(&(a as u16, b as u16))
     }
 
-    fn compressed_bytes(&self) -> usize {
+    pub(crate) fn compressed_bytes(&self) -> usize {
         let mut bytes = 0usize;
         for fp in &self.func_parent {
             if let Some((_, map)) = fp {
@@ -5780,7 +5780,7 @@ impl StructuralGraph {
         bytes
     }
 
-    fn build(
+    pub(crate) fn build(
         table: &BitTable,
         schema: &NativeSchema,
         k_min: usize,
@@ -6252,7 +6252,7 @@ impl StructuralGraph {
                 continue;
             }
             let pb = col_means[col_b];
-            let mut scored: Vec<(f64, ColParentRule)> = Vec::new();
+            let mut scored: Vec<(f64, usize, ColParentRule)> = Vec::new();
             for (p_cat, (mut imps, mut excs)) in by_child_parent[col_b].drain() {
                 imps.sort_unstable();
                 imps.dedup();
@@ -6263,12 +6263,12 @@ impl StructuralGraph {
                 let exact_complement_col = excs
                     .iter()
                     .copied()
-                    .find(|&ca| (col_means[ca] + pb - 1.0).abs() < 0.002);
+                    .find(|&ca| (col_means[ca] + pb - 1.0).abs() < 0.003);
                 // Check 2: Exact 2-column equivalence (`c_a <=> col_b`: `P(c_a) == P(col_b)` & `N(c_a & !col_b) == 0`)
                 let exact_equiv_col = imps
                     .iter()
                     .copied()
-                    .find(|&ca| (col_means[ca] - pb).abs() < 0.002);
+                    .find(|&ca| (col_means[ca] - pb).abs() < 0.003);
                 // Check 3: Exact categorical partition (`sum P(imp) == P(col_b)` AND `sum P(exc) == 1 - P(col_b)`)
                 let is_exact_partition = if p_attr.kind == "categorical" {
                     let p_imp_sum: f64 = imps.iter().map(|&col| col_means[col]).sum();
@@ -6290,6 +6290,7 @@ impl StructuralGraph {
                 };
                 scored.push((
                     cov,
+                    p_cat,
                     ColParentRule {
                         imp_cols: imps,
                         exc_cols: excs,
@@ -6298,9 +6299,17 @@ impl StructuralGraph {
                     },
                 ));
             }
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Deterministic tie-break: higher coverage, fewer rule cols, then smaller `p_cat`
+            scored.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| {
+                        (a.2.imp_cols.len() + a.2.exc_cols.len())
+                            .cmp(&(b.2.imp_cols.len() + b.2.exc_cols.len()))
+                    })
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             scored.truncate(1);
-            col_rules[col_b] = scored.into_iter().map(|(_, r)| r).collect();
+            col_rules[col_b] = scored.into_iter().map(|(_, _, r)| r).collect();
         }
         let _ = col_to_state_idx;
 
@@ -6318,15 +6327,15 @@ impl StructuralGraph {
 /// with optional binary equality trigger `eq_col` where `Y_lo == min(Y_hi, max_lo)` at `>= 99.5%`,
 /// e.g. `PINCP <= HINCP` and `NP_1 => PINCP == HINCP`; `8 B/rule`).
 #[derive(Debug, Clone)]
-struct ContDominanceRule {
-    lo_cpos: usize,
-    hi_cpos: usize,
-    eq_col: Option<usize>,
+pub(crate) struct ContDominanceRule {
+    pub(crate) lo_cpos: usize,
+    pub(crate) hi_cpos: usize,
+    pub(crate) eq_col: Option<usize>,
 }
 
 /// Auto-detect continuous dominance pairs (`Y_a <= Y_b` on `>= 99.5%` of positive rows) and
 /// optional `k_min`-compliant binary equality triggers (`eq_col => Y_a == Y_b` on `>= 99.5%` of rows).
-fn detect_cont_dominance(
+pub(crate) fn detect_cont_dominance(
     table: &BitTable,
     schema: &NativeSchema,
     k_min: usize,
@@ -6433,7 +6442,7 @@ fn detect_cont_dominance(
 
 /// Sample one continuous `(y_norm, hurdle_class)` from a chosen atomic bucket, optionally enforcing
 /// an upper native-unit cap `upper_cap_dollars` (e.g. `PINCP <= HINCP` within overlapping buckets!).
-fn sample_bucket_value(
+pub(crate) fn sample_bucket_value(
     dist: &HurdleLogNormalMix,
     bucket: &ContAtomicBucket,
     cond_dom_opt: Option<&TargetColDomain>,
@@ -6480,7 +6489,7 @@ fn sample_bucket_value(
 
 /// Auto-detect rounded survey reporting quantum per continuous attribute (e.g., `$10` for `ELEP`,
 /// `0.0` if genuinely continuous) using exact interior values (`4 B/target`).
-fn detect_cont_grid_steps(table: &BitTable, schema: &NativeSchema) -> Vec<f64> {
+pub(crate) fn detect_cont_grid_steps(table: &BitTable, schema: &NativeSchema) -> Vec<f64> {
     const CANDS: [f64; 6] = [1000.0, 500.0, 100.0, 50.0, 10.0, 1.0];
     let mut steps = vec![0.0f64; schema.cont_attr_indices.len()];
     let stride = (table.num_rows / 40_000).max(1);

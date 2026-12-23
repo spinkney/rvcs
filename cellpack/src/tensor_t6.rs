@@ -156,12 +156,12 @@ pub fn mul_one_minus_f32(dst: &mut [f32], src: &[f32]) {
 }
 
 #[inline]
-fn silu_f32(x: f32) -> f32 {
+pub(crate) fn silu_f32(x: f32) -> f32 {
     x / (1.0f32 + (-x).exp())
 }
 
 #[inline]
-fn layer_norm_f32(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32]) {
+pub(crate) fn layer_norm_f32(x: &[f32], w: &[f32], b: &[f32], y: &mut [f32]) {
     let dim = x.len();
     let inv_n = 1.0f32 / (dim as f32);
     let mut sum = 0.0f32;
@@ -544,6 +544,15 @@ impl StanTensorTable {
     /// For `neural_flow_stan_tensor`, materializes `flow_bank_r` stratified antithetic QMC draws
     /// (default `4096`) into the exact same L1-cached `StanTensorTable` using NEON `dot4_f32`.
     pub fn load(path: &Path, flow_bank_r: usize) -> Result<Self, String> {
+        let (table, _) = Self::load_with_latents(path, flow_bank_r)?;
+        Ok(table)
+    }
+
+    /// Load a `.cpkt6` checkpoint and also return the materialized flow latents `zs` (if neural flow).
+    pub fn load_with_latents(
+        path: &Path,
+        flow_bank_r: usize,
+    ) -> Result<(Self, Option<Vec<Vec<f32>>>), String> {
         let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let mut r = BufReader::with_capacity(4 * 1024 * 1024, file);
         let mut magic = [0u8; 8];
@@ -669,24 +678,27 @@ impl StanTensorTable {
             );
             let payload_compressed_bytes = w_b + td_q.nbytes + mc_b + cont_bytes + gtm_b + global_col_means.len() * 4;
 
-            Ok(Self {
-                kind: header.kind,
-                schema,
-                config: header.config,
-                metrics: header.metrics,
-                rank_r,
-                weights,
-                weights_f64,
-                cat_probs_col,
-                cont_dists,
-                target_scales,
-                global_col_logit_cal,
-                global_col_means,
-                global_target_means,
-                cat_class_priors,
-                payload_compressed_bytes,
-                flow_generator: None,
-            })
+            Ok((
+                Self {
+                    kind: header.kind,
+                    schema,
+                    config: header.config,
+                    metrics: header.metrics,
+                    rank_r,
+                    weights,
+                    weights_f64,
+                    cat_probs_col,
+                    cont_dists,
+                    target_scales,
+                    global_col_logit_cal,
+                    global_col_means,
+                    global_target_means,
+                    cat_class_priors,
+                    payload_compressed_bytes,
+                    flow_generator: None,
+                },
+                None,
+            ))
         } else if header.kind == "neural_flow_stan_tensor" {
             let dz = header.config["latent_dim"].as_u64().ok_or("missing latent_dim")? as usize;
             let flow_w = header.config["flow_width"].as_u64().ok_or("missing flow_width")? as usize;
@@ -863,24 +875,27 @@ impl StanTensorTable {
             );
 
             let gcm_bytes = global_col_means.len() * 4;
-            Ok(Self {
-                kind: header.kind,
-                schema,
-                config: header.config,
-                metrics: header.metrics,
-                rank_r,
-                weights,
-                weights_f64,
-                cat_probs_col,
-                cont_dists,
-                target_scales,
-                global_col_logit_cal,
-                global_col_means,
-                global_target_means,
-                cat_class_priors,
-                payload_compressed_bytes: payload_compressed_bytes + gcm_bytes,
-                flow_generator: Some(flow_gen),
-            })
+            Ok((
+                Self {
+                    kind: header.kind,
+                    schema,
+                    config: header.config,
+                    metrics: header.metrics,
+                    rank_r,
+                    weights,
+                    weights_f64,
+                    cat_probs_col,
+                    cont_dists,
+                    target_scales,
+                    global_col_logit_cal,
+                    global_col_means,
+                    global_target_means,
+                    cat_class_priors,
+                    payload_compressed_bytes: payload_compressed_bytes + gcm_bytes,
+                    flow_generator: Some(flow_gen),
+                },
+                Some(zs),
+            ))
         } else {
             Err(format!("unsupported .cpkt6 kind: {}", header.kind))
         }
@@ -891,7 +906,7 @@ impl StanTensorTable {
     }
 
     #[inline]
-    fn single_col_exp_delta(&self, cond: &CompiledQueryCondition, attr_id: usize) -> f64 {
+    pub(crate) fn single_col_exp_delta(&self, cond: &CompiledQueryCondition, attr_id: usize) -> f64 {
         let attr_cols = &self.schema.attributes[attr_id].col_ids;
         let mut matched: Option<(usize, bool)> = None;
         let mut cnt = 0usize;
@@ -1230,7 +1245,7 @@ impl StanTensorTable {
             .collect()
     }
 
-    fn decode_component_person(
+    pub(crate) fn decode_component_person(
         &self,
         r_idx: usize,
         cond: Option<&CompiledQueryCondition>,
@@ -1403,7 +1418,7 @@ fn helmert_exact_center_col(
     }
 }
 
-fn compute_target_scales(
+pub(crate) fn compute_target_scales(
     schema: &NativeSchema,
     weights_f64: &[f64],
     cont_dists: &[Vec<HurdleLogNormalMix>],
@@ -1429,7 +1444,7 @@ fn compute_target_scales(
 }
 
 #[inline]
-fn shift_prob_exp(p: f64, exp_delta: f64) -> f64 {
+pub(crate) fn shift_prob_exp(p: f64, exp_delta: f64) -> f64 {
     if exp_delta == 1.0 || p <= 0.0 || p >= 1.0 {
         return p.clamp(0.0, 1.0);
     }
@@ -1462,7 +1477,7 @@ fn solve_weighted_binary_logit_shift(probs: &[f64], weights: &[f64], target_p: f
     delta
 }
 
-fn compute_col_logit_calibrations(
+pub(crate) fn compute_col_logit_calibrations(
     schema: &NativeSchema,
     rank_r: usize,
     weights_f64: &[f64],
@@ -1532,7 +1547,7 @@ fn compute_col_logit_calibrations(
     out
 }
 
-fn generate_antithetic_lhs_f32(n_points: usize, dz: usize, seed: u64) -> Vec<Vec<f32>> {
+pub(crate) fn generate_antithetic_lhs_f32(n_points: usize, dz: usize, seed: u64) -> Vec<Vec<f32>> {
     let pairs = n_points.div_ceil(2).max(1);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut half = vec![vec![0.0f32; dz]; pairs];

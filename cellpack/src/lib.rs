@@ -8,6 +8,7 @@ pub mod dae_global;
 pub mod dae_model;
 pub mod dataset;
 pub mod diffusion_cell;
+pub mod flow_superres;
 pub mod geo_icar;
 pub mod gp_cell;
 pub mod joint_opt;

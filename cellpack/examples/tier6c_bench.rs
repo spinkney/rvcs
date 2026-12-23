@@ -16,6 +16,7 @@ use cellpack::dae_cell::DiffusionEncoderCellTable;
 use cellpack::dae_global::{GlobalAggConfig, GlobalDiffusionLatent};
 use cellpack::dae_model::{LoadedDaeModel, PosteriorLatentDraws};
 use cellpack::dataset::BitTable;
+use cellpack::flow_superres::TiledFlowBank;
 use cellpack::gp_cell::{InducingGpCellTable, InducingGpConfig, LatentGaussianCellTable};
 use cellpack::native_schema::{NativePerson, NativeSchema};
 use cellpack::partition::{DoobTreeConfig, OtAvgConfig, partition_doob_tree, partition_ot_avg};
@@ -32,6 +33,7 @@ enum EvalEngine<'a> {
     Tier5AGlobal(&'a GlobalDiffusionLatent),
     Tier5BCell(&'a DiffusionEncoderCellTable),
     Tier6(&'a StanTensorTable),
+    Tier6CvFlow(&'a TiledFlowBank),
     Tier6C(&'a StanResidualCellTable),
 }
 
@@ -54,6 +56,9 @@ impl<'a> EvalEngine<'a> {
             EvalEngine::Tier5AGlobal(g) => g.evaluate_query(&q.predicates, q.target_idx),
             EvalEngine::Tier5BCell(c) => c.evaluate_query(&q.predicates, q.target_idx),
             EvalEngine::Tier6(t6) => t6.evaluate_query(&q.predicates, q.target_idx),
+            EvalEngine::Tier6CvFlow(b) => {
+                b.evaluate_query_mipmap_lod(&q.predicates, q.target_idx, 0.45, 1.0, 24, None).0
+            }
             EvalEngine::Tier6C(t6c) => t6c.evaluate_query(&q.predicates, q.target_idx),
         }
     }
@@ -229,6 +234,21 @@ fn main() -> Result<(), String> {
         &PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier6_flow/model.cpkt6"),
         4096,
     )?);
+    let mut t6_cvflow_bank = TiledFlowBank::load_ctf_flow(
+        &PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier6_ctf_flow_v2/model.cpkt6"),
+        64,
+        0.002,
+    )?;
+    t6_cvflow_bank.attach_structural_rules(&table, 500);
+    // Compact R=8,256 stratified bank from the same 1-step CV flow for fast V_stan extraction in Tier 6C-CVFlow
+    let t6_cvflow_base = Arc::new(
+        TiledFlowBank::load_ctf_flow(
+            &PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier6_ctf_flow_v2/model.cpkt6"),
+            16,
+            0.002,
+        )?
+        .table,
+    );
 
     // Load or compute exact same k_min = 500 PCA-48 OT-Avg partition used across all previous benchmarks!
     let k_min = 500usize;
@@ -898,6 +918,14 @@ fn main() -> Result<(), String> {
     let t6c_flow = StanResidualCellTable::build(&table, &p_base, t6_flow.clone(), cfg_k80_r8_orth2)?;
     let b_flow = t0_fl.elapsed().as_secs_f64();
 
+    let t0_cvfl_bal = Instant::now();
+    let t6c_cvflow_bal = StanResidualCellTable::build(&table, &p_base, t6_cvflow_base.clone(), cfg_k96_r8_orth0)?;
+    let b_cvfl_bal = t0_cvfl_bal.elapsed().as_secs_f64();
+
+    let t0_cvfl_hi = Instant::now();
+    let t6c_cvflow_hi = StanResidualCellTable::build(&table, &p_base, t6_cvflow_base.clone(), cfg_k128_r8_orth0)?;
+    let b_cvfl_hi = t0_cvfl_hi.elapsed().as_secs_f64();
+
     eprintln!("[tier6c-bench] loading Tier 5-Unified & building k_min=500 baseline tiers...");
     let t5_dir = PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier5_unified");
     let loaded_t5 = LoadedDaeModel::load(&t5_dir.join("model.cpkdae"))?;
@@ -937,11 +965,14 @@ fn main() -> Result<(), String> {
     let mb_t6a = mb_of(t6_direct.total_compressed_bytes());
     let mb_t6k = mb_of(t6_k500.total_compressed_bytes());
     let mb_t6f = mb_of(t6_flow.total_compressed_bytes());
+    let mb_t6cv = mb_of(t6_cvflow_bank.total_compressed_bytes());
 
     let mb_cmp = mb_of(t6c_compact.total_compressed_bytes());
     let mb_bal = mb_of(t6c_balanced.total_compressed_bytes());
     let mb_hi = mb_of(t6c_high.total_compressed_bytes());
     let mb_fl = mb_of(t6c_flow.total_compressed_bytes());
+    let mb_cvfl_bal = mb_of(t6c_cvflow_bal.total_compressed_bytes());
+    let mb_cvfl_hi = mb_of(t6c_cvflow_hi.total_compressed_bytes());
     let rho_geo = t6c_high.geo.as_ref().map_or(0.0, |g| g.mean_fitted_rho);
 
     let mut md = String::new();
@@ -949,7 +980,7 @@ fn main() -> Result<(), String> {
     let _ = writeln!(md, "- Raw bit-packed table: **{raw_mb:.2} MB** (`1,343,045 rows × 1,351 binary cols + 4 continuous targets` -> **145 native attributes**).");
     let _ = writeln!(md, "- Partition (`k_min = 500`): `M = {}` cells (PCA-48 OT-Avg, identical to Tier 1/2/3/5B benchmarks).", p_base.cells.len());
     let _ = writeln!(md, "- Stan BYM2 / ICAR Spatial Geography Layer: 48 contiguous states + DC (`109` Queen edges, Riebler `s_ICAR = 0.5250`, Empirical Bayes mean spatial mixing `rho = {rho_geo:.2}`) + disconnected island singletons (`AK`, `HI`) + `654` strictly `k_min`-compliant `(STATE, PUMA)` Sinkhorn-IPF pairs.");
-    let _ = writeln!(md, "- Pure-Rust NEON+Rayon build times: `6C-Compact ({mb_cmp:.2} MB)` = `{b_cmp:.1}s`, `6C-Balanced ({mb_bal:.2} MB)` = `{b_bal:.1}s`, `6C-High ({mb_hi:.2} MB)` = `{b_hi:.1}s`, `6C-Flow ({mb_fl:.2} MB)` = `{b_flow:.1}s`.\n");
+    let _ = writeln!(md, "- Pure-Rust NEON+Rayon build times: `6C-Compact ({mb_cmp:.2} MB)` = `{b_cmp:.1}s`, `6C-Balanced ({mb_bal:.2} MB)` = `{b_bal:.1}s`, `6C-High ({mb_hi:.2} MB)` = `{b_hi:.1}s`, `6C-Flow ({mb_fl:.2} MB)` = `{b_flow:.1}s`, `6C-CVFlow-Bal ({mb_cvfl_bal:.2} MB)` = `{b_cvfl_bal:.1}s`, `6C-CVFlow-High ({mb_cvfl_hi:.2} MB)` = `{b_cvfl_hi:.1}s`.\n");
 
     let rows: Vec<(String, f64, String, EvalEngine<'_>)> = vec![
         ("Tier 1 (Cell Marginals, k=500)".into(), mb_ct1, format!("{:.1}x", raw_mb / mb_ct1), EvalEngine::Tier1(&ct1)),
@@ -960,11 +991,14 @@ fn main() -> Result<(), String> {
         ("Tier 5B-Unified (k=500, r=12 rel-ov)".into(), mb_t5b, format!("{:.1}x", raw_mb / mb_t5b), EvalEngine::Tier5BCell(&t5b)),
         ("Tier 6A: Direct Stan (`R=2048`, 0 cells)".into(), mb_t6a, format!("{:.1}x (0 cells)", raw_mb / mb_t6a), EvalEngine::Tier6(&t6_direct)),
         ("Tier 6A-k500: Direct Stan (`w_r*N≥500`)".into(), mb_t6k, format!("{:.1}x (min 500HH)", raw_mb / mb_t6k), EvalEngine::Tier6(&t6_k500)),
-        ("Tier 6B: Neural Flow (`0 cells, 4k`)".into(), mb_t6f, format!("{:.1}x (0 cells)", raw_mb / mb_t6f), EvalEngine::Tier6(&t6_flow)),
+        ("Tier 6B: Legacy Neural Flow (`0 cells, 4k`)".into(), mb_t6f, format!("{:.1}x (0 cells)", raw_mb / mb_t6f), EvalEngine::Tier6(&t6_flow)),
+        ("**Tier 6B-CV: 1-Step CTF Flow (`0 cells, 33k LOD`)**".into(), mb_t6cv, format!("{:.1}x (min 570HH)", raw_mb / mb_t6cv), EvalEngine::Tier6CvFlow(&t6_cvflow_bank)),
         ("**Tier 6C-Compact (`K=64 r=6+2 +BYM2`, k500)**".into(), mb_cmp, format!("{:.1}x (strict k500)", raw_mb / mb_cmp), EvalEngine::Tier6C(&t6c_compact)),
         ("**Tier 6C-Balanced (`K=96 r=8 +BYM2`, k500)**".into(), mb_bal, format!("{:.1}x (strict k500)", raw_mb / mb_bal), EvalEngine::Tier6C(&t6c_balanced)),
         ("**Tier 6C-High (`K=128 r=8 +BYM2+ov`, k500)**".into(), mb_hi, format!("{:.1}x (strict k500)", raw_mb / mb_hi), EvalEngine::Tier6C(&t6c_high)),
-        ("**Tier 6C-Flow (`Flow K=80 r=8+2 +BYM2`)**".into(), mb_fl, format!("{:.1}x", raw_mb / mb_fl), EvalEngine::Tier6C(&t6c_flow)),
+        ("**Tier 6C-Flow (`Legacy Flow K=80 r=8+2 +BYM2`)**".into(), mb_fl, format!("{:.1}x", raw_mb / mb_fl), EvalEngine::Tier6C(&t6c_flow)),
+        ("**Tier 6C-CVFlow-Bal (`CV-Flow K=96 r=8 +BYM2`)**".into(), mb_cvfl_bal, format!("{:.1}x (strict k500)", raw_mb / mb_cvfl_bal), EvalEngine::Tier6C(&t6c_cvflow_bal)),
+        ("**Tier 6C-CVFlow-High (`CV-Flow K=128 r=8 +BYM2+ov`)**".into(), mb_cvfl_hi, format!("{:.1}x (strict k500)", raw_mb / mb_cvfl_hi), EvalEngine::Tier6C(&t6c_cvflow_hi)),
     ];
 
     eprintln!("[tier6c-bench] evaluating batch query suites...");
@@ -1010,9 +1044,9 @@ fn main() -> Result<(), String> {
             t_str,
             fmt_val(rows[2].3.eval(q) * scale),
             fmt_val(rows[5].3.eval(q) * scale),
-            fmt_val(rows[9].3.eval(q) * scale),
             fmt_val(rows[10].3.eval(q) * scale),
             fmt_val(rows[11].3.eval(q) * scale),
+            fmt_val(rows[12].3.eval(q) * scale),
         );
     }
 
@@ -1047,9 +1081,11 @@ fn main() -> Result<(), String> {
     let (mae_bal, us_bal, gap_bal) = eval_gb_c(&t6c_balanced);
     let (mae_hi, us_hi, gap_hi) = eval_gb_c(&t6c_high);
     let (mae_fl, us_fl, gap_fl) = eval_gb_c(&t6c_flow);
+    let (mae_cvb, us_cvb, gap_cvb) = eval_gb_c(&t6c_cvflow_bal);
+    let (mae_cvh, us_cvh, gap_cvh) = eval_gb_c(&t6c_cvflow_hi);
     let _ = writeln!(
         md,
-        "\n**`GROUP BY STATE` (`VEH_2 ∧ ELEP_ge_200 ∧ MAR_1`, 51 states):** 6C-Compact MAE = `{mae_cmp:.1} HHs` ({us_cmp:.1} µs, gap `{gap_cmp:.2e}`) | 6C-Balanced MAE = `{mae_bal:.1} HHs` ({us_bal:.1} µs, gap `{gap_bal:.2e}`) | 6C-High MAE = `{mae_hi:.1} HHs` ({us_hi:.1} µs, gap `{gap_hi:.2e}`) | 6C-Flow MAE = `{mae_fl:.1} HHs` ({us_fl:.1} µs, gap `{gap_fl:.2e}`).\n"
+        "\n**`GROUP BY STATE` (`VEH_2 ∧ ELEP_ge_200 ∧ MAR_1`, 51 states):** 6C-Compact MAE = `{mae_cmp:.1} HHs` ({us_cmp:.1} µs, gap `{gap_cmp:.2e}`) | 6C-Balanced MAE = `{mae_bal:.1} HHs` ({us_bal:.1} µs, gap `{gap_bal:.2e}`) | 6C-High MAE = `{mae_hi:.1} HHs` ({us_hi:.1} µs, gap `{gap_hi:.2e}`) | 6C-Flow MAE = `{mae_fl:.1} HHs` ({us_fl:.1} µs, gap `{gap_fl:.2e}`) | 6C-CVFlow-Bal MAE = `{mae_cvb:.1} HHs` ({us_cvb:.1} µs, gap `{gap_cvb:.2e}`) | 6C-CVFlow-High MAE = `{mae_cvh:.1} HHs` ({us_cvh:.1} µs, gap `{gap_cvh:.2e}`).\n"
     );
 
     // Rare-query stress tests
@@ -1065,8 +1101,8 @@ fn main() -> Result<(), String> {
     }).collect();
     let ex_rare = evaluate_exact_batch(&table, &rare_qs);
     let _ = writeln!(md, "## Rare 5-Way / 6-Way Query Stress Test\n");
-    let _ = writeln!(md, "| Rare Query | True | Tier 3A GP (`9.94MB`) | Tier 5B-Unified (`4.33MB`) | **6C-Compact (`{mb_cmp:.2}MB`)** | **6C-Balanced (`{mb_bal:.2}MB`)** | **6C-High (`{mb_hi:.2}MB`)** |");
-    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(md, "| Rare Query | True | Tier 3A GP (`9.94MB`) | Tier 5B-Unified (`4.33MB`) | **6C-Compact (`{mb_cmp:.2}MB`)** | **6C-Balanced (`{mb_bal:.2}MB`)** | **6C-High (`{mb_hi:.2}MB`)** | **6C-CVFlow-High (`{mb_cvfl_hi:.2}MB`)** |");
+    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|");
     for (qi, (nm, preds)) in rare_specs.iter().enumerate() {
         let truth = ex_rare[qi] * n;
         let fmt = |v: f64| -> String {
@@ -1075,12 +1111,13 @@ fn main() -> Result<(), String> {
         };
         let _ = writeln!(
             md,
-            "| {nm} | {truth:.0} | {} | {} | {} | {} | {} |",
+            "| {nm} | {truth:.0} | {} | {} | {} | {} | {} | {} |",
             fmt(t3a.evaluate_query(preds, None) * n),
             fmt(t5b.evaluate_query(preds, None) * n),
             fmt(t6c_compact.evaluate_query(preds, None) * n),
             fmt(t6c_balanced.evaluate_query(preds, None) * n),
             fmt(t6c_high.evaluate_query(preds, None) * n),
+            fmt(t6c_cvflow_hi.evaluate_query(preds, None) * n),
         );
     }
 
@@ -1091,6 +1128,8 @@ fn main() -> Result<(), String> {
     let s_bal: Vec<NativePerson> = (0..20_000).map(|_| t6c_balanced.sample_unconditional(&mut gen_rng)).collect();
     let s_hi: Vec<NativePerson> = (0..20_000).map(|_| t6c_high.sample_unconditional(&mut gen_rng)).collect();
     let s_fl: Vec<NativePerson> = (0..20_000).map(|_| t6c_flow.sample_unconditional(&mut gen_rng)).collect();
+    let s_cvb: Vec<NativePerson> = (0..20_000).map(|_| t6c_cvflow_bal.sample_unconditional(&mut gen_rng)).collect();
+    let s_cvh: Vec<NativePerson> = (0..20_000).map(|_| t6c_cvflow_hi.sample_unconditional(&mut gen_rng)).collect();
 
     let _ = writeln!(md, "\n## Generative Fidelity Audit (20,000 Unconditional Native-Encoding Samples)\n");
     let _ = writeln!(md, "| Model | Encoding Validity | Mean 1-way Abs Err (1,351 cols) | Pairwise Cov RMSE (32 cols) | W1 `PINCP` ($) | W1 `HINCP` ($) | W1 `ELEP` ($/mo) | W1 `VALP` ($) |");
@@ -1099,7 +1138,9 @@ fn main() -> Result<(), String> {
         (format!("**Tier 6C-Compact (`K=64 r=6+2 +BYM2`, {mb_cmp:.2}MB)**"), &s_cmp),
         (format!("**Tier 6C-Balanced (`K=96 r=8 +BYM2`, {mb_bal:.2}MB)**"), &s_bal),
         (format!("**Tier 6C-High (`K=128 r=8 +BYM2+ov`, {mb_hi:.2}MB)**"), &s_hi),
-        (format!("**Tier 6C-Flow (`Flow K=80 r=8+2 +BYM2`, {mb_fl:.2}MB)**"), &s_fl),
+        (format!("**Tier 6C-Flow (`Legacy Flow K=80 r=8+2 +BYM2`, {mb_fl:.2}MB)**"), &s_fl),
+        (format!("**Tier 6C-CVFlow-Bal (`CV-Flow K=96 r=8 +BYM2`, {mb_cvfl_bal:.2}MB)**"), &s_cvb),
+        (format!("**Tier 6C-CVFlow-High (`CV-Flow K=128 r=8 +BYM2+ov`, {mb_cvfl_hi:.2}MB)**"), &s_cvh),
     ] {
         let (v, e1, pc, w1) = generative_fidelity_metrics(&table, &t6_direct.schema, sam, &active_cols);
         let _ = writeln!(md, "| {lbl} | {v:.2}% | {e1:.5} | {pc:.5} | ${:.0} | ${:.0} | ${:.1} | ${:.0} |", w1[0], w1[1], w1[2], w1[3]);

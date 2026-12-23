@@ -11,6 +11,7 @@ use cellpack::dae_cell::DiffusionEncoderCellTable;
 use cellpack::dae_global::{GlobalAggConfig, GlobalDiffusionLatent};
 use cellpack::dae_model::{LoadedDaeModel, PosteriorLatentDraws};
 use cellpack::dataset::BitTable;
+use cellpack::flow_superres::TiledFlowBank;
 use cellpack::native_schema::NativePerson;
 use cellpack::synth_audit::{AuditContext, SynthBiasReport};
 use cellpack::tensor_t6::StanTensorTable;
@@ -142,6 +143,26 @@ fn main() -> Result<(), String> {
         let c6b = t6_flow.sample_conditional(&ca_preds, n_cond, &mut rng);
         reports.push(ctx.audit_model("Tier 6B Flow (4k bank)", &table, schema, &s6b, &c6b, |p| t6_flow.evaluate_query(p, None)));
         eprintln!("  Tier 6B Flow done in {:.1}s", t0.elapsed().as_secs_f64());
+
+        // 2b. Tier 6B-CV 1-Step CTF Flow (pure neural & +1KB zero-cell structural rules)
+        let ctf_path = PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier6_ctf_flow_v2/model.cpkt6");
+        if ctf_path.exists() {
+            eprintln!("[synth-audit] auditing Tier 6B-CV 1-Step CTF Flow...");
+            let t0 = Instant::now();
+            let ctf_pure = TiledFlowBank::load_ctf_flow(&ctf_path, 64, 0.002)?;
+            let s_cp: Vec<NativePerson> = (0..n_uncond).map(|_| ctf_pure.sample_unconditional(&mut rng)).collect();
+            let c_cp = ctf_pure.sample_conditional_tiled(&ca_preds, n_cond, &mut rng);
+            reports.push(ctx.audit_model("Tier 6B-CV 1-Step (pure, 33k)", &table, schema, &s_cp, &c_cp, |p| ctf_pure.evaluate_query_tiled(p, None)));
+            eprintln!("  Tier 6B-CV pure done in {:.1}s", t0.elapsed().as_secs_f64());
+
+            let t0 = Instant::now();
+            let mut ctf_rules = ctf_pure;
+            ctf_rules.attach_structural_rules(&table, 500);
+            let s_cr: Vec<NativePerson> = (0..n_uncond).map(|_| ctf_rules.sample_unconditional(&mut rng)).collect();
+            let c_cr = ctf_rules.sample_conditional_tiled(&ca_preds, n_cond, &mut rng);
+            reports.push(ctx.audit_model("Tier 6B-CV 1-Step (+1KB struct, 0 cells)", &table, schema, &s_cr, &c_cr, |p| ctf_rules.evaluate_query_tiled(p, None)));
+            eprintln!("  Tier 6B-CV +struct done in {:.1}s", t0.elapsed().as_secs_f64());
+        }
     }
 
     // 3. Tier 6C-Balanced & Tier 6C-High (+BYM2)
@@ -311,6 +332,21 @@ fn main() -> Result<(), String> {
             let c = t6c.sample_conditional(&ca_preds, n_cond, &mut rng);
             reports.push(ctx.audit_model(lbl, &table, schema, &s, &c, |p| t6c.evaluate_query(p, None)));
             eprintln!("  {lbl} done in {:.1}s", t0.elapsed().as_secs_f64());
+        }
+        let ctf_path = PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier6_ctf_flow_v2/model.cpkt6");
+        if ctf_path.exists() {
+            let t6_cv_base = Arc::new(TiledFlowBank::load_ctf_flow(&ctf_path, 16, 0.002)?.table);
+            for (lbl, cfg) in [
+                ("Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2)", cfg_bal),
+                ("Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov)", cfg_hi),
+            ] {
+                let t0 = Instant::now();
+                let t6c = StanResidualCellTable::build(&table, &p_base, t6_cv_base.clone(), cfg)?;
+                let s: Vec<NativePerson> = (0..n_uncond).map(|_| t6c.sample_unconditional(&mut rng)).collect();
+                let c = t6c.sample_conditional(&ca_preds, n_cond, &mut rng);
+                reports.push(ctx.audit_model(lbl, &table, schema, &s, &c, |p| t6c.evaluate_query(p, None)));
+                eprintln!("  {lbl} done in {:.1}s", t0.elapsed().as_secs_f64());
+            }
         }
     }
 

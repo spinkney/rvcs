@@ -2,7 +2,7 @@
 # End-to-end reproduction script for CellPack (Tiers 1 through 6C + Stan ICAR/BYM2 geography).
 #
 # Usage:
-#   ./scripts/recreate_analysis.sh --tests-only       # Synthetic fixtures + 44 Rust release tests
+#   ./scripts/recreate_analysis.sh --tests-only       # Synthetic fixtures + 45 Rust release tests
 #   ./scripts/recreate_analysis.sh --benchmarks-only  # Run Rust benchmarks against existing data/ & out/ checkpoints
 #   ./scripts/recreate_analysis.sh --train-only       # Ingest PUMS (if needed) + train Tier 5-Unified & Tier 6 models
 #   ./scripts/recreate_analysis.sh --all              # Full pipeline: ingest -> train -> tests -> all benchmarks
@@ -52,8 +52,11 @@ run_py_sync() {
 
 run_synth_and_tests() {
     run_py_sync
-    echo "[recreate] Generating synthetic Tier 6 Python-to-Rust parity fixtures..."
+    echo "[recreate] Generating synthetic Tier 6 & CTF 1-step flow Python-to-Rust parity fixtures..."
     (cd "${PY_DIR}" && uv run python train_tier6.py \
+        --mode synth \
+        --out-dir "${ROOT_DIR}/out/tier6_synth_fixture")
+    (cd "${PY_DIR}" && uv run python train_tier6_cvflow.py \
         --mode synth \
         --out-dir "${ROOT_DIR}/out/tier6_synth_fixture")
 
@@ -61,7 +64,7 @@ run_synth_and_tests() {
     (cd "${PY_DIR}" && uv run python verify_synthetic.py)
     (cd "${PY_DIR}" && uv run python proto_helmert_tensor.py)
 
-    echo "[recreate] Running full Rust release test suite (44 tests across 16 suites)..."
+    echo "[recreate] Running full Rust release test suite (45 tests across 17 suites)..."
     (cd "${ROOT_DIR}" && cargo test --release)
 }
 
@@ -100,6 +103,16 @@ run_train() {
         --seed 202612 \
         --out-dir "${ROOT_DIR}/out")
 
+    echo "[recreate] Training Tier 6B-CV Coarse-to-Fine 1-Step Flow (K=512 pure-state, k_min=500)..."
+    (cd "${PY_DIR}" && uv run python train_tier6_cvflow.py \
+        --data "${DATA_BIN}" \
+        --mode full \
+        --num-protos 512 \
+        --k-min 500 \
+        --steps 3200 \
+        --seed 202612 \
+        --out-dir "${ROOT_DIR}/out/tier6_ctf_flow_v2")
+
     echo "[recreate] Running Stan Helmert held-out ablation scripts..."
     (cd "${PY_DIR}" && uv run python proto_helmert_ablation.py)
     (cd "${PY_DIR}" && uv run python proto_helmert_full_check.py)
@@ -122,7 +135,10 @@ run_benchmarks() {
     echo "[recreate] Running Tier 6A/6B benchmark -> out/tier6_bench.md..."
     (cd "${ROOT_DIR}" && cargo run --release --example tier6_bench)
 
-    echo "[recreate] Running Tier 6C + Stan BYM2/ICAR full benchmark -> out/tier6c_bench.md..."
+    echo "[recreate] Running CV-inspired flow super-resolution & 1-step CTF flow benchmark -> out/flow_superres_bench.md..."
+    (cd "${ROOT_DIR}" && cargo run --release --example flow_superres_bench -- --ctf "${ROOT_DIR}/out/tier6_ctf_flow_v2/model.cpkt6" --audit)
+
+    echo "[recreate] Running Tier 6C + Tier 6C-CVFlow + Stan BYM2/ICAR full benchmark -> out/tier6c_bench.md..."
     (cd "${ROOT_DIR}" && cargo run --release --example tier6c_bench)
 
     echo "[recreate] Running Tier 6C rare-slice BYM2/ICAR ablation (--diag-rare)..."
