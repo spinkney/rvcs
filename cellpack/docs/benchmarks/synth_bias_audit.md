@@ -12,11 +12,11 @@ Held-out adversarial propensity discriminators (`50/50` split, `0.0000` pMSE / `
 | Tier 6A-k500 (Direct R=2048) | 0.02225 | 0.6040 | 0.04144 | 0.8291 | 52.36% | 0.00211 | 0.00581 | 0.00381 (2.51σ) |
 | Tier 6B Flow (4k bank) | 0.01633 | 0.5448 | 0.04092 | 0.7807 | 59.65% | 0.00169 | 0.00965 | 0.00212 (1.06σ) |
 | Tier 6B-CV 1-Step (pure, 33k) | 0.01605 | 0.5408 | 0.01734 | 0.8580 | 0.00% | 0.00146 | 0.00080 | 0.00180 (1.05σ) |
-| Tier 6B-CV 1-Step (+1KB struct, 0 cells) | 0.01647 | 0.5602 | 0.00676 | 0.6643 | 0.00% | 0.00140 | 0.00077 | 0.00172 (1.00σ) |
-| Tier 6C-Balanced (+BYM2) | 0.01574 | 0.5677 | 0.00399 | 0.6464 | 0.00% | 0.00148 | 0.00082 | 0.00109 (0.78σ) |
-| Tier 6C-High (+BYM2+ov) | 0.01630 | 0.5595 | 0.00227 | 0.6112 | 0.00% | 0.00126 | 0.00092 | 0.00143 (0.91σ) |
-| Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2) | 0.01686 | 0.5795 | 0.00261 | 0.6227 | 0.00% | 0.00140 | 0.00098 | 0.00161 (1.03σ) |
-| Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov) | 0.01625 | 0.5637 | 0.00126 | 0.5326 | 0.00% | 0.00136 | 0.00088 | 0.00157 (0.93σ) |
+| Tier 6B-CV 1-Step (+1KB struct, 0 cells) | 0.01845 | 0.5844 | 0.01464 | 0.7511 | 0.00% | 0.00141 | 0.00092 | 0.00193 (1.12σ) |
+| Tier 6C-Balanced (+BYM2) | 0.01425 | 0.5566 | 0.00466 | 0.5534 | 0.00% | 0.00117 | 0.00082 | 0.00175 (1.07σ) |
+| Tier 6C-High (+BYM2+ov) | 0.01430 | 0.5525 | 0.00119 | 0.5336 | 0.00% | 0.00115 | 0.00080 | 0.00136 (0.79σ) |
+| Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2) | 0.01545 | 0.5581 | 0.00061 | 0.5198 | 0.00% | 0.00119 | 0.00087 | 0.00141 (0.82σ) |
+| Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov) | 0.01533 | 0.5580 | 0.00061 | 0.5283 | 0.00% | 0.00123 | 0.00096 | 0.00145 (0.95σ) |
 
 ## 2. Small-Subgroup Calibration, Upper-Tail Dependence & Exact Cap Rates
 
@@ -28,11 +28,11 @@ Held-out adversarial propensity discriminators (`50/50` split, `0.0000` pMSE / `
 | Tier 6A-k500 (Direct R=2048) | 3.77 / 5.97 | 39.5% | +1.3/+1.6/+0.8/+0.7 | +0.8/+0.3/-5.0 | -210 / +12.4 / -20795 | -6.3 / -1.6 / -24.4 |
 | Tier 6B Flow (4k bank) | 3.55 / 5.10 | 49.8% | +0.2/+0.3/+0.1/+0.1 | -1.3/-0.8/-11.0 | -21 / +0.2 / -145771 | -14.6 / -8.0 / -30.0 |
 | Tier 6B-CV 1-Step (pure, 33k) | 0.56 / 3.92 | 19.9% | +0.2/-0.1/-0.0/-0.1 | +0.1/+1.5/-2.0 | +2304 / +17.5 / -8387 | -7.8 / -4.5 / -7.3 |
-| Tier 6B-CV 1-Step (+1KB struct, 0 cells) | 0.56 / 4.08 | 17.6% | +0.2/-0.1/-0.0/+0.1 | -0.2/-0.2/-2.5 | +5767 / +8.8 / -23587 | -8.1 / -5.6 / -10.6 |
-| Tier 6C-Balanced (+BYM2) | 1.79 / 4.25 | 14.8% | -0.4/-0.3/-0.2/-0.2 | +0.0/-0.9/+0.6 | +4028 / +5.1 / +15520 | +0.4 / +2.3 / -16.6 |
-| Tier 6C-High (+BYM2+ov) | 1.76 / 4.63 | 16.2% | -0.2/-0.4/-0.2/-0.2 | -0.2/-1.4/+0.6 | +8118 / -0.5 / +694 | +0.8 / +1.7 / -6.0 |
-| Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2) | 1.52 / 4.45 | 20.9% | -0.5/-0.3/-0.1/-0.3 | +0.4/-1.9/+1.0 | +6713 / -8.9 / +19192 | +4.0 / +3.4 / -14.0 |
-| Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov) | 1.53 / 3.79 | 19.2% | -0.2/-0.4/-0.3/-0.2 | -2.9/-2.4/-0.2 | -690 / -1.3 / -11217 | +2.0 / +0.7 / -5.3 |
+| Tier 6B-CV 1-Step (+1KB struct, 0 cells) | 0.56 / 4.48 | 16.3% | +0.1/-0.3/-0.1/+0.0 | +1.2/-0.5/-1.9 | +9455 / +8.2 / +413 | -7.7 / -5.3 / -8.9 |
+| Tier 6C-Balanced (+BYM2) | 0.28 / 3.90 | 15.3% | -0.1/-0.2/-0.0/-0.1 | +0.1/-0.1/-1.8 | +2264 / +6.1 / -17333 | +1.2 / +1.8 / -16.7 |
+| Tier 6C-High (+BYM2+ov) | 0.28 / 3.84 | 14.6% | +0.0/-0.1/+0.0/-0.1 | -1.3/-1.4/-4.0 | -1116 / +8.5 / -37918 | -1.0 / +0.4 / -18.0 |
+| Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2) | 0.28 / 4.76 | 18.8% | -0.1/-0.2/+0.0/-0.1 | -0.4/-0.7/-2.4 | -844 / +6.1 / -6903 | +4.5 / +2.1 / -11.3 |
+| Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov) | 0.28 / 4.89 | 16.8% | -0.1/-0.3/-0.3/-0.1 | -0.3/-0.6/-2.0 | -356 / +6.2 / -37532 | +2.0 / +0.9 / -5.9 |
 
 ## 3. Top Discriminating Features & Interactions (What Leaks Synthetic Bias)
 
@@ -55,17 +55,17 @@ Held-out adversarial propensity discriminators (`50/50` split, `0.0000` pMSE / `
   - Linear top leaks: `VALP_bin_175000_to_210000` (0.093), `VALP_bin_264000_to_300000` (0.078), `ELEP_bin_ge_360` (0.078), `ELEP_bin_100_to_110` (0.078), `VALP_bin_525000_to_695000` (0.071), `WKWN_ge_52` (0.068)
   - Nonlinear GBDT top splits: `ANC2P_999 × ANC_2` (6720.1), `PAOC_NA × SEX_1` (2799.2), `MAR_1 × HHT_1` (1569.5), `CONT_PINCP × CONT_HINCP` (1270.5), `NP_2 × NPF_2` (975.1), `ELEP_ge_200 × CONT_ELEP` (813.4)
 - **Tier 6B-CV 1-Step (+1KB struct, 0 cells)**
-  - Linear top leaks: `ELEP_bin_100_to_110` (0.111), `RACASN_1` (0.097), `VALP_bin_175000_to_210000` (0.095), `LANX_1` (0.094), `MIG_3` (0.091), `WAOB_5` (0.091)
-  - Nonlinear GBDT top splits: `MAR_1 × HHT_1` (1996.1), `HINCP_ge_100000 × POVPIP_ge_501` (1383.5), `POVPIP_ge_501 × HINCP_ge_50000` (695.9), `POVPIP_ge_501 × CONT_PINCP` (693.1), `CONT_PINCP × CONT_HINCP` (153.1), `VALP_ge_300000 × CONT_VALP` (93.6)
+  - Linear top leaks: `ELEFP_1` (0.305), `ELEFP_2` (0.233), `ELEP_NA` (0.115), `ZERO_ELEP` (0.115), `ELEP_bin_100_to_110` (0.113), `VALP_bin_175000_to_210000` (0.080)
+  - Nonlinear GBDT top splits: `NWLA_3 × NWAB_3` (2360.0), `NP_2 × NPF_2` (1838.7), `POVPIP_ge_501 × CONT_PINCP` (1573.5), `NWLK_3 × NWAB_2` (1099.1), `MAR_1 × HHT_1` (1005.4), `NWLA_3 × NWLK_3` (988.5)
 - **Tier 6C-Balanced (+BYM2)**
-  - Linear top leaks: `WAOB_5` (0.096), `OCPIP_bin_lt_6` (0.083), `RACASN_1` (0.079), `GASP_ge_200` (0.074), `RACNUM_3` (0.065), `LANX_1` (0.062)
-  - Nonlinear GBDT top splits: `NP_2 × NPF_2` (988.1), `POVPIP_ge_501 × CONT_HINCP` (644.8), `NWLK_3 × NWAB_2` (483.1), `NWLA_3 × NWAB_3` (444.5), `NWLA_2 × NWAB_3` (385.3), `MAR_1 × HHT_1` (299.6)
+  - Linear top leaks: `PUMA_00400` (0.071), `PUMA_00101` (0.064), `PUMA_01000` (0.063), `RAC3P_003` (0.062), `PUMA_00200` (0.055), `PUMA_00302` (0.055)
+  - Nonlinear GBDT top splits: `TEN_1 × MRGP_NA` (1426.5), `MRGP_NA × TEN_2` (837.0), `WKHP_40_to_42 × CONT_PINCP` (83.8), `MARHT_1 × POVPIP_ge_501` (68.8), `NWAB_3 × CONT_HINCP` (27.9), `HFL_3 × GASFP_3` (23.2)
 - **Tier 6C-High (+BYM2+ov)**
-  - Linear top leaks: `WAOB_5` (0.106), `RAC1P_3` (0.078), `GASP_ge_200` (0.076), `RACASN_1` (0.073), `OCPIP_bin_lt_6` (0.072), `RACNUM_3` (0.071)
-  - Nonlinear GBDT top splits: `NP_2 × NPF_2` (734.1), `HINCP_ge_100000 × POVPIP_ge_501` (462.6), `HINS1_1 × PRIVCOV_1` (268.1), `PUBCOV_1 × HINS3_1` (190.4), `WIF_NA × NP_1` (136.4), `VALP_ge_1000000 × CONT_VALP` (100.0)
+  - Linear top leaks: `PUMA_00100` (0.062), `RAC3P_003` (0.061), `PUMA_01000` (0.058), `PUMA_01901` (0.056), `PERNP_5000_to_16000` (0.056), `PUMA_02702` (0.055)
+  - Nonlinear GBDT top splits: `HFL_1 × GASFP_3` (399.2), `HHT_1 × POVPIP_ge_501` (60.5), `WAGP_0_to_1000 × DRIVESP_1` (44.8), `GASFP_4 × ZERO_ELEP` (34.6), `CONT_PINCP` (26.7), `ANC_1 × ANC_2` (20.7)
 - **Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2)**
-  - Linear top leaks: `WAOB_5` (0.101), `MIG_3` (0.080), `RACASN_1` (0.077), `RAC1P_3` (0.077), `RACNUM_3` (0.073), `OCPIP_bin_lt_6` (0.063)
-  - Nonlinear GBDT top splits: `TEN_1 × MRGP_NA` (1208.1), `NWLA_3 × NWAB_3` (536.0), `POVPIP_ge_501 × CONT_HINCP` (437.3), `MAR_1 × HHT_1` (166.9), `HHT_1 × HHT2_02` (136.8), `PUBCOV_1 × HINS3_2` (102.3)
+  - Linear top leaks: `PUMA_00400` (0.073), `PUMA_01000` (0.064), `PUMA_00200` (0.062), `POVPIP_98_to_140` (0.062), `GASP_ge_200` (0.059), `RAC3P_003` (0.056)
+  - Nonlinear GBDT top splits: `WKL_1 × ZERO_PINCP` (76.3), `BLD_02 × CONT_ELEP` (46.0), `WAGP_0_to_1000 × DRIVESP_1` (35.1), `NP_2 × NPF_2` (23.8), `WKWN_NA × ZERO_PINCP` (17.6), `ACR_1 × ANC_2` (16.6)
 - **Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov)**
-  - Linear top leaks: `WAOB_5` (0.089), `RACASN_1` (0.078), `PUMA_00400` (0.076), `MIG_3` (0.072), `CAP_HINCP` (0.071), `HINCP_bin_150200_to_188600` (0.067)
-  - Nonlinear GBDT top splits: `POVPIP_ge_501 × CONT_HINCP` (190.5), `PUBCOV_1 × HINS3_1` (154.1), `PUBCOV_2 × HINS3_2` (104.7), `PUBCOV_2 × HINS3_1` (85.9), `CONT_HINCP × CAP_PINCP` (83.0), `STATE_06 × CONT_VALP` (77.6)
+  - Linear top leaks: `PUMA_01000` (0.066), `PUMA_00302` (0.061), `PUMA_00902` (0.059), `JWTRNS_03` (0.059), `RAC3P_003` (0.054), `JWTRNS_12` (0.053)
+  - Nonlinear GBDT top splits: `WKWN_NA × ZERO_PINCP` (69.1), `WKHP_40_to_42 × CONT_PINCP` (46.7), `WAGP_0_to_1000 × DRIVESP_1` (38.1), `POVPIP_ge_501 × CONT_PINCP` (30.2), `NWLA_2 × NWAB_3` (29.2), `HHT_1 × POVPIP_ge_501` (27.0)

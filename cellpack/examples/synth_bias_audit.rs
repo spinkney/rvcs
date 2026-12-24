@@ -325,10 +325,13 @@ fn main() -> Result<(), String> {
             eprintln!("  {lbl} done in {:.1}s", t0.elapsed().as_secs_f64());
         }
     } else {
-        for (lbl, cfg) in [("Tier 6C-Balanced (+BYM2)", cfg_bal), ("Tier 6C-High (+BYM2+ov)", cfg_hi)] {
+        for (lbl, cfg, seed) in [
+            ("Tier 6C-Balanced (+BYM2)", cfg_bal, 20261231u64),
+            ("Tier 6C-High (+BYM2+ov)", cfg_hi, 20261232u64),
+        ] {
             let t0 = Instant::now();
             let t6c = StanResidualCellTable::build(&table, &p_base, t6_k500.clone(), cfg)?;
-            let s: Vec<NativePerson> = (0..n_uncond).map(|_| t6c.sample_unconditional(&mut rng)).collect();
+            let s = t6c.sample_unconditional_batch(n_uncond, seed);
             let c = t6c.sample_conditional(&ca_preds, n_cond, &mut rng);
             reports.push(ctx.audit_model(lbl, &table, schema, &s, &c, |p| t6c.evaluate_query(p, None)));
             eprintln!("  {lbl} done in {:.1}s", t0.elapsed().as_secs_f64());
@@ -336,13 +339,13 @@ fn main() -> Result<(), String> {
         let ctf_path = PathBuf::from("/Users/sean/code/rvcs/cellpack/out/tier6_ctf_flow_v2/model.cpkt6");
         if ctf_path.exists() {
             let t6_cv_base = Arc::new(TiledFlowBank::load_ctf_flow(&ctf_path, 16, 0.002)?.table);
-            for (lbl, cfg) in [
-                ("Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2)", cfg_bal),
-                ("Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov)", cfg_hi),
+            for (lbl, cfg, seed) in [
+                ("Tier 6C-CVFlow-Bal (CV-Flow K=96 +BYM2)", cfg_bal, 20261233u64),
+                ("Tier 6C-CVFlow-High (CV-Flow K=128 +BYM2+ov)", cfg_hi, 20261234u64),
             ] {
                 let t0 = Instant::now();
                 let t6c = StanResidualCellTable::build(&table, &p_base, t6_cv_base.clone(), cfg)?;
-                let s: Vec<NativePerson> = (0..n_uncond).map(|_| t6c.sample_unconditional(&mut rng)).collect();
+                let s = t6c.sample_unconditional_batch(n_uncond, seed);
                 let c = t6c.sample_conditional(&ca_preds, n_cond, &mut rng);
                 reports.push(ctx.audit_model(lbl, &table, schema, &s, &c, |p| t6c.evaluate_query(p, None)));
                 eprintln!("  {lbl} done in {:.1}s", t0.elapsed().as_secs_f64());

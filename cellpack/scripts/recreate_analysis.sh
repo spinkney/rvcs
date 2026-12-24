@@ -2,7 +2,7 @@
 # End-to-end reproduction script for CellPack (Tiers 1 through 6C + Stan ICAR/BYM2 geography).
 #
 # Usage:
-#   ./scripts/recreate_analysis.sh --tests-only       # Synthetic fixtures + 45 Rust release tests
+#   ./scripts/recreate_analysis.sh --tests-only       # Synthetic fixtures + 56 Rust release tests
 #   ./scripts/recreate_analysis.sh --benchmarks-only  # Run Rust benchmarks against existing data/ & out/ checkpoints
 #   ./scripts/recreate_analysis.sh --train-only       # Ingest PUMS (if needed) + train Tier 5-Unified & Tier 6 models
 #   ./scripts/recreate_analysis.sh --all              # Full pipeline: ingest -> train -> tests -> all benchmarks
@@ -64,7 +64,7 @@ run_synth_and_tests() {
     (cd "${PY_DIR}" && uv run python verify_synthetic.py)
     (cd "${PY_DIR}" && uv run python proto_helmert_tensor.py)
 
-    echo "[recreate] Running full Rust release test suite (45 tests across 17 suites)..."
+    echo "[recreate] Running full Rust release test suite (56 tests across 19 suites)..."
     (cd "${ROOT_DIR}" && cargo test --release)
 }
 
@@ -146,6 +146,12 @@ run_benchmarks() {
 
     echo "[recreate] Running Path C synthetic-bias & small-cell audit -> out/synth_bias_audit.md..."
     (cd "${ROOT_DIR}" && cargo run --release --example synth_bias_audit)
+
+    echo "[recreate] Running Path B (BayesSeq) vs Tier 6 benchmark & posterior UQ calibration -> out/bayes_seq_bench.md..."
+    (cd "${ROOT_DIR}" && cargo run --release --example bayes_seq_bench)
+
+    echo "[recreate] Running Provably DP Tier 6C (k_min >= 50) frontier benchmark -> out/dp_tier6c_bench.md..."
+    (cd "${ROOT_DIR}" && cargo run --release --example dp_tier6c_bench)
 
     echo "[recreate] Done. Fresh reports written to ${ROOT_DIR}/out/*.md"
 }

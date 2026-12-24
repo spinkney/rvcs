@@ -3,6 +3,8 @@
 This document summarizes all six tiers implemented in `cellpack` and benchmarked on the `1,343,045 × 1,351` U.S. Census ACS PUMS household dataset (`245.92 MB` raw bit-packed, compiled into `145` native attributes: `141` categorical/refined-interval groups totaling `1,315` classes plus `4` continuous Hurdle Right-Censored Log-Normal targets `PINCP`, `HINCP`, `ELEP`, `VALP`).
 
 Full per-tier benchmark reports are archived in [docs/benchmarks/](benchmarks/):
+- [dp_tier6c_bench.md](benchmarks/dp_tier6c_bench.md) — **Provably Differentially Private Tier 6C (`DP-Tier6C`)**: end-to-end replace-one $\mu$-GDP / $\rho$-zCDP from raw `BitTable` (`k_min >= 50` noisy floor, zero non-private checkpoints), `k_min × ε` frontier (`k_min in {50, 100, 250, 500}`, `ε in {1, 2, 4, 8}` at `δ = 10⁻⁶`), Path C audit, rounding heaps, 50/50 DP posterior UQ, and full audited privacy budget ledger
+- [bayes_seq_bench.md](benchmarks/bayes_seq_bench.md) — **Path B** (Hierarchical Bayesian Sequential Conditional Synthesizer: Stan BYM2/ICAR + isometric `zero_sum_nd` 3-D interaction tensors + non-parametric Bayesian Bootstrap continuous draws + posterior UQ) vs. Tier 6B-CV, Tier 6C-High, and Tier 6C-CVFlow-High
 - [tier6c_bench.md](benchmarks/tier6c_bench.md) — Tier 6C (Stan Sum-to-Zero Subspace + Stan ICAR/BYM2 spatial geography + coherent Path A sampler + `Tier 6C-CVFlow` built on the 1-step CV flow) vs. Tiers 1–6B
 - [flow_superres_bench.md](benchmarks/flow_superres_bench.md) — CV-inspired flow-bank super-resolution: `4k -> 32k` tiled culling, two-pass deferred Mipmap LOD, foveated local zoom, and Coarse-to-Fine 1-Step Flow (`Tier 6B-CV`)
 - [synth_bias_audit.md](benchmarks/synth_bias_audit.md) — Path C synthetic-bias and small-cell audit (held-out linear + depth-2 GBDT propensity discriminators, impossible `(STATE, PUMA)` rate, 10-smallest-state calibration, cap-rate fidelity, upper-tail dependence, and analytical-vs-sampler self-consistency)
@@ -30,7 +32,9 @@ Full per-tier benchmark reports are archived in [docs/benchmarks/](benchmarks/):
 | **Tier 6A / 6A-k500** | Zero-cell rank-`2,048` nonnegative Stan Sum-to-Zero Helmert CP Tensor (`w_r N >= 500` optional floor) with ARM64 NEON slice evaluation | Yes | `src/tensor_t6.rs`, `python/dae_train/train_tier6.py` |
 | **Tier 6B** | Zero-cell 4-step Heun continuous Neural Flow generator trained with 1/2/3/4-way Stan Helmert interaction tensor matching | Yes | `src/tensor_t6.rs`, `python/dae_train/train_tier6.py` |
 | **Tier 6B-CV (1-Step CTF Flow)** | Zero-cell `K = 516` pure-state coarse pyramid (`min 570 HHs`, `sqrt-u8` anchor + right-censored MLE base + valid `(STATE, PUMA)` mask) + 1-step conditional AdaLN residual flow (`1 NFE`), evaluated via `33k` native tiles, unbiased two-pass Mipmap LOD, foveated zoom, and `+1 KB` zero-cell structural/dominance rules | Yes | `src/flow_superres.rs`, `python/dae_train/train_tier6_cvflow.py` |
-| **Tier 6C / 6C-CVFlow (+BYM2+Path A)** | `k_min`-cell pure-aware `sqrt-u8` marginals + exact cell Hurdle Log-Normal heads with `sqrt-u8` cap probabilities (`4 B/cell`) + variance-tempered Stan Contrast Subspace `V_stan` (`i8`, extracted from Direct Stan `6A-k500` or 1-step CV Flow `6B-CV`) + per-cell `K × r_glob` factors `B_m` + **Stan ICAR/BYM2 spatial geography** (`STATE` + Sinkhorn-IPF `STATE × PUMA`) + deterministic `k_min`-compliant `StructuralGraph` & continuous dominance coupling + Stein-Sheppard calibration + sparse loading overrides + `n_qe >= 5` Newton-Laplace tail tilting + continuous Newton-Laplace $t_6$ SIR conditional sampling | Yes | `src/tensor_t6_cell.rs`, `src/geo_icar.rs`, `src/synth_audit.rs`, `src/flow_superres.rs` |
+| **Tier 6C / 6C-CVFlow (+BYM2+NonParam+UQ)** | `k_min`-cell pure-aware `sqrt-u8` marginals + Hurdle-separated `disjoint_partition` & PAVA nested survival bands + non-parametric `k_min`-compliant within-bucket rounding heaps (`ContTargetAtomTable`, `VALP` `$500k`/`$1M` heaps & `$10` `ELEP` grid) + variance-tempered Stan Contrast Subspace `V_stan` (`i8`, from `6A-k500` or `6B-CV`) + per-cell `K × r_glob` factors `B_m` + **Stan ICAR/BYM2 spatial geography** (per-column BYM2 state log-odds + hybrid `480`-col direct & rank-8 SVD `(STATE, PUMA)` log-odds + zero-Jensen `col_geo_alpha`) + zero-drift `StructuralGraph` (Phase-1 2-D Sinkhorn couplings, `CellExactImpRule`, `cont_zero` triggers, Phase-2 `(cont, co_cat)` conditional tables) + `ContDominanceRule` (`PINCP <= HINCP`, `NP_1` Bayes conditioning, `!NP_1` empirical PMI) + 3-stage Kitagawa + antithetic + Golden-Ratio QMC batch sampling + fast parallel `sample_posterior_tables` Bayesian Bootstrap UQ | Yes (Non-parametric heaps + posterior UQ) | `src/tensor_t6_cell.rs`, `src/geo_icar.rs`, `src/synth_audit.rs`, `src/flow_superres.rs` |
+| **DP-Tier 6C (`k_min >= 50`, pure DP)** | End-to-end bounded replace-one $\mu$-GDP / $\rho$-zCDP builder from raw `BitTable` with zero non-private checkpoints: `DpBudgetLedger` adaptive composition (`M1` global 1-way & continuous moments, `M2` Analyze-Gauss `C×C` GOE Gram for `V_dp`, `M3` 2-level hierarchical DP Lloyd K-Means in `PCA-24` with noisy leaf floor `>= k_min`, `M4a/M4b` coarse+leaf weighted atomic counts with per-coordinate adaptive EB shrinkage & M1 raking, `M5a/M5b` Wigner-denoised `32×32` GOE leaf covariances fused with Law-of-Total-Covariance `V_dp` prior + 2-component `HurdleLogNormalMix`, `M6` DP Stan BYM2/ICAR with Fisher-attenuated state/PUMA logits & Bonferroni-gated `51×89` PUMA grid, `M7` public-grid rounding heaps, `M8a/M8b` DP structural/dominance tables) + DP-inflated posterior UQ | Yes (Provably DP + public-grid heaps + DP UQ) | `src/dp.rs`, `src/tensor_t6_cell.rs`, `src/geo_icar.rs`, `src/tensor_t6.rs` |
+| **Path B (`BayesSeq`)** | Hierarchical Bayesian sequential conditional factorization `P(GEO) * prod_a P(X_a \| X_{pa(a)})` in pure Rust + Rayon (`57.9s` build): exact Dirichlet-Multinomial `STATE`/`PUMA\|STATE` & deterministic Boolean lookups, `140` Stan BYM2/ICAR spatial state random effects with exact `51×51` Newton-Laplace posterior Cholesky, `79` Helmert-space `(STATE, PUMA)` shrinkage tables, `436` mode-by-mode isometric `zero_sum_nd` 3-D interaction tensors (`H_a ⊗ H_b ⊗ H_y`), non-parametric threshold-aligned quantile bins + bit-exact `f64` Dirichlet Bayesian Bootstrap atoms, and ancestor-pruned unbiased Sequential Importance Sampling (SIS) | Yes (Non-parametric empirical heaps + posterior UQ) | `src/bayes_seq.rs`, `src/geo_icar.rs` |
 
 ---
 
@@ -50,13 +54,18 @@ All rows except Tier 4\* use the exact Seed `202612` query suite (`120` 2-way, `
 | **Tier 6A** Direct Stan `R=2048` | **0 cells** | 2.70 | 91.2× | 1249.9 (7.62%) | 936.1 (16.37%) | 277.9 (17.75%) | 7.44% | 319.4 HHs (323 µs) | 79.4 µs | **Yes** (Uncond & Exact Bayes Cond) |
 | **Tier 6A-k500** Direct Stan `w_r N≥500` | **0 cells** (min 500) | 2.70 | 91.2× | 1421.0 (6.59%) | 816.6 (16.80%) | 310.3 (20.84%) | 6.70% | 271.7 HHs (**313 µs**) | **66.4 µs** | **Yes** (Uncond & Exact Bayes Cond) |
 | **Tier 6B** Legacy Neural Flow | **0 cells** | 2.22 | 111.0× | 1847.1 (11.01%) | 1239.4 (20.96%) | 188.8 (17.89%) | 10.17% | 368.0 HHs (406 µs) | 156 µs | **Yes** (Continuous 4-step Flow Uncond & Cond) |
-| **Tier 6B-CV** 1-Step CTF Flow (`33k` LOD) | **0 cells** (min 570) | 2.27 | 108.4× | 1477.1 (9.55%) | 385.5 (9.66%) | 194.8 (13.34%) | 8.40% | **136.4 HHs** (2.1 ms) | 202 µs | **Yes** (1-step CTF Flow + `+1 KB` struct rules) |
-| **Tier 6C-Compact** `K=64 r=6+2 +BYM2` | 2,016 (`k=500`) | 4.11 | 59.8× | 589.9 (5.60%) | 374.9 (8.19%) | 110.7 (7.51%) | 5.50% | 236.6 HHs (5.9 ms) | 656 µs | **Yes** (Coherent cell + BYM2 + Laplace SIR) |
-| **Tier 6C-Balanced** `K=96 r=8 +BYM2` | 2,016 (`k=500`) | 4.74 | 51.9× | 602.1 (5.63%) | 326.7 (7.15%) | 118.5 (7.76%) | 5.34% | 213.2 HHs (7.6 ms) | 558 µs | **Yes** (Coherent cell + BYM2 + Laplace SIR) |
-| **Tier 6C-High** `K=128 r=8 +BYM2+ov` | 2,016 (`k=500`) | 5.65 | 43.6× | **537.6** (5.40%) | **309.5** (6.70%) | 100.5 (**6.90%**) | 5.08% | 200.5 HHs (8.6 ms) | 634 µs | **Yes** (Coherent cell + BYM2 + Laplace SIR) |
-| **Tier 6C-Flow** `Legacy Flow K=80 r=8+2` | 2,016 (`k=500`) | 4.77 | 51.6× | 754.8 (7.32%) | 352.3 (6.79%) | 144.8 (8.58%) | 6.03% | 250.2 HHs (7.6 ms) | 524 µs | **Yes** (Coherent cell + BYM2 + Laplace SIR) |
-| **Tier 6C-CVFlow-Bal** `CV-Flow K=96 +BYM2` | 2,016 (`k=500`) | 4.74 | 51.9× | 738.8 (7.28%) | 380.5 (7.08%) | 134.0 (9.88%) | 5.24% | 208.1 HHs (8.0 ms) | 552 µs | **Yes** (Coherent cell + BYM2 + Laplace SIR) |
-| **Tier 6C-CVFlow-High** `CV-Flow K=128 +BYM2+ov` | 2,016 (`k=500`) | 5.65 | 43.6× | 693.8 (6.87%) | 345.4 (**6.18%**) | **96.2** (7.49%) | 5.18% | 168.2 HHs (8.8 ms) | 630 µs | **Yes** (Coherent cell + BYM2 + Laplace SIR) |
+| **Tier 6B-CV** 1-Step CTF Flow (`33k` LOD) | **0 cells** (min 570) | 2.29 | 107.5× | 1477.1 (9.55%) | 385.5 (9.66%) | 194.8 (13.34%) | 8.40% | 136.4 HHs (2.1 ms) | 216 µs | **Yes** (1-step CTF Flow + `+1 KB` struct rules) |
+| **Tier 6C-Compact** `K=64 r=6+2 +BYM2` | 2,016 (`k=500`) | 4.55 | 54.1× | 586.3 (5.57%) | 262.0 (6.73%) | 110.0 (7.36%) | 5.45% | 115.6 HHs (2.4 ms) | 471 µs | **Yes** (NonParam heaps + QMC batch + UQ) |
+| **Tier 6C-Balanced** `K=96 r=8 +BYM2` | 2,016 (`k=500`) | 5.17 | 47.6× | 597.8 (5.58%) | 243.2 (5.98%) | 117.2 (7.49%) | 5.30% | 99.7 HHs (2.7 ms) | 601 µs | **Yes** (NonParam heaps + QMC batch + UQ) |
+| **Tier 6C-High** `K=128 r=8 +BYM2+ov` | 2,016 (`k=500`) | 6.06 | 40.6× | **533.7** (5.35%) | **231.8** (5.66%) | 99.5 (**6.73%**) | 5.05% | 94.3 HHs (2.9 ms) | 582 µs | **Yes** (NonParam heaps + QMC batch + UQ) |
+| **Tier 6C-Flow** `Legacy Flow K=80 r=8+2` | 2,016 (`k=500`) | 5.20 | 47.3× | 753.0 (7.32%) | 259.5 (5.70%) | 144.2 (8.48%) | 5.99% | 102.7 HHs (2.8 ms) | 514 µs | **Yes** (NonParam heaps + QMC batch + UQ) |
+| **Tier 6C-CVFlow-Bal** `CV-Flow K=96 +BYM2` | 2,016 (`k=500`) | 5.17 | 47.6× | 738.1 (7.27%) | 315.0 (6.20%) | 134.0 (9.95%) | 5.25% | 113.2 HHs (2.6 ms) | 547 µs | **Yes** (NonParam heaps + QMC batch + UQ) |
+| **Tier 6C-CVFlow-High** `CV-Flow K=128 +BYM2+ov` | 2,016 (`k=500`) | 6.06 | 40.6× | 693.5 (6.88%) | 298.8 (**5.43%**) | **96.1** (7.51%) | 5.16% | **73.8 HHs** (2.9–3.5 ms) | 586 µs | **Yes** (NonParam heaps + QMC batch + UQ) |
+| **DP-Tier 6C** (`k=50`, `ε=1.0`, `δ=10⁻⁶`) | 561 (`k=50`, 967 PUMAs) | 1.88 | 130.8× | — (11.94%) | — (14.17%) | — (13.64%) | 7.42% | 210.5 HHs | 146 µs | **Yes** (Provably DP + public heaps + DP UQ) |
+| **DP-Tier 6C** (`k=50`, `ε=4.0`, `δ=10⁻⁶`) | 981 (`k=50`, 967 PUMAs) | 3.47 | 70.9× | — (8.07%) | — (10.29%) | — (11.46%) | 5.78% | 172.7 HHs | 358 µs | **Yes** (Provably DP + public heaps + DP UQ) |
+| **DP-Tier 6C** (`k=50`, `ε=8.0`, `δ=10⁻⁶`) | 1,022 (`k=50`, 967 PUMAs) | 3.65 | 67.4× | — (7.44%) | — (8.71%) | — (10.54%) | 6.14% | 191.8 HHs | 379 µs | **Yes** (Provably DP + public heaps + DP UQ) |
+| **Path B (`BayesSeq` SIS, `2,048` particles)** | No cells (1,008 PUMAs) | 14.98 | 16.4× | 2247.1 (9.94%) | 769.1 (15.73%) | 249.6 (16.00%) | 8.14% | 112.5 HHs (104.1 ms) | 4,113 µs | **Yes** (Sequential + NonParam + Posterior UQ) |
+| **Path B (`BayesSeq` `200k` Synth Bank)** | Materialized bank | 36.62 | 6.7× | 1875.7 (6.88%) | 585.2 (11.86%) | 230.9 (16.80%) | 6.04% | 137.1 HHs (23.4 ms) | 432 µs | **Yes** (Pre-sampled 200k draws) |
 
 All Tier 5 and Tier 6 `GROUP BY STATE` queries satisfy exact sum conservation (`|total - sum(groups)| <= 1.4e-16`). On Tier 6C, the Stan BYM2/ICAR graph covers the 48 contiguous U.S. states plus DC (`109` Queen land-border edges, Riebler scaling `s_ICAR = 0.525021`, Empirical Bayes mean spatial mixing `rho = 0.72`) with Alaska and Hawaii as disconnected island singletons, plus `654` strictly `k_min`-compliant `(STATE, PUMA)` pairs (`N >= 500`) calibrated with 5-pass Sinkhorn/IPF prior-odds scaling.
 
@@ -64,11 +73,11 @@ All Tier 5 and Tier 6 `GROUP BY STATE` queries satisfy exact sum conservation (`
 
 ## 3. Named Household Queries (`k_min = 500`)
 
-| Query | True | Tier 3A GP | Tier 5B-Unified | Tier 6A-k500 | 6C-Compact (`4.11 MB`) | 6C-Balanced (`4.73 MB`) | 6C-High (`5.64 MB`) |
+| Query | True | Tier 3A GP | Tier 5B-Unified | Tier 6A-k500 | 6C-Compact (`4.55 MB`) | 6C-Balanced (`5.17 MB`) | 6C-High (`6.08 MB`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 146,278 | 1.79% | 0.43% | **0.07%** | 2.35% | 2.02% | 1.31% |
-| `STATE_06 (CA) ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 14,829 | 2.03% | **0.78%** | 2.58% | 2.81% | 4.39% | 3.93% |
-| `STATE_48 (TX) ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 17,649 | 2.14% | **0.58%** | 2.91% | 1.72% | 2.85% | 2.51% |
+| `STATE_06 (CA) ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 14,829 | 2.03% | **0.78%** | 2.58% | 1.78% | 1.21% | 1.33% |
+| `STATE_48 (TX) ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 17,649 | 2.14% | 0.58% | 2.91% | 0.97% | **0.46%** | 0.76% |
 | `TEN_1 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 85,055 | 1.17% | 1.11% | 1.18% | 1.58% | 1.21% | **0.12%** |
 | `HFL_3 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 61,628 | 3.05% | 0.93% | 3.97% | 1.91% | 1.02% | **0.71%** |
 | `HINCP≥$100k ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 87,445 | 1.27% | 0.52% | 2.01% | 1.10% | 1.26% | **0.01%** |
@@ -79,13 +88,13 @@ All Tier 5 and Tier 6 `GROUP BY STATE` queries satisfy exact sum conservation (`
 
 ## 4. Rare 5-Way / 6-Way Slice Stress Tests
 
-| Rare Slice | True | Tier 3A (`9.94 MB`) | Tier 5B (`4.33 MB`) | Tier 6B (`2.22 MB`) | Tier 6B-CV (`2.27 MB`) | 6C-Balanced (`4.74 MB`) | 6C-High (`5.65 MB`) | **6C-CVFlow-High (`5.65 MB`)** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `CA PUMA_00700 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 125 | 77.6 (37.9%) | 10.8 (91.4%) | 54.8 (56.2%) | **101.8 (18.5%)** | 85.2 (31.9%) | 87.2 (30.3%) | 88.4 (29.3%) |
-| `TX PUMA_00100 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 138 | 219.7 (59.2%) | 173.6 (25.8%) | 177.5 (28.6%) | 185.5 (34.4%) | 168.4 (22.0%) | 164.6 (19.2%) | **155.0 (12.3%)** |
-| `CA ∧ VALP≥$1M ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ VEH_4 ∧ TEN_1` | 265 | 277.2 (4.6%) | **266.4 (0.5%)** | 69.8 (73.7%) | 215.3 (18.8%) | 259.3 (2.1%) | 253.7 (4.3%) | 293.9 (10.9%) |
-| `HI ∧ VALP≥$1M ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ MAR_1` | 80 | **67.5 (15.6%)** | 64.2 (19.7%) | 23.1 (71.1%) | 52.3 (34.6%) | 59.5 (25.6%) | 57.7 (27.9%) | 66.8 (16.5%) |
-| `AK ∧ VEH_3 ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ MAR_1` | 7 | 13.1 (86.8%) | 5.6 (20.4%) | 5.5 (21.1%) | 5.4 (22.8%) | 9.3 (32.4%) | 9.1 (29.6%) | 9.5 (36.4%) |
+| Rare Slice | True | Tier 3A (`9.94 MB`) | Tier 5B (`4.33 MB`) | Tier 6B-CV (`2.29 MB`) | **6C-High (`6.06 MB`)** | **6C-CVFlow-High (`6.06 MB`)** | Path B SIS (`14.98 MB`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `CA PUMA_00700 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 125 | 77.6 (37.9%) | 10.8 (91.4%) | 101.8 (18.5%) | 128.8 (3.0%) | **127.4 (1.9%)** | 118.2 (5.5%) |
+| `TX PUMA_00100 ∧ VEH_2 ∧ ELEP≥$200 ∧ MAR_1` | 138 | 219.7 (59.2%) | 173.6 (25.8%) | 185.5 (34.4%) | **129.4 (6.2%)** | 125.6 (9.0%) | 127.3 (7.8%) |
+| `CA ∧ VALP≥$1M ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ VEH_4 ∧ TEN_1` | 265 | 277.2 (4.6%) | **266.4 (0.5%)** | 215.3 (18.8%) | 256.8 (3.1%) | 272.1 (2.7%) | 301.8 (13.9%) |
+| `HI ∧ VALP≥$1M ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ MAR_1` | 80 | 67.5 (15.6%) | 64.2 (19.7%) | 52.3 (34.6%) | **77.2 (3.5%)** | 74.4 (7.0%) | 87.4 (9.3%) |
+| `AK ∧ VEH_3 ∧ ELEP≥$400 ∧ HINCP≥$200k ∧ MAR_1` | 7 | 13.1 (86.8%) | 5.6 (20.4%) | 5.4 (22.8%) | **8.4 (19.6%)** | 8.5 (21.6%) | 8.4 (20.5%) |
 
 ---
 
@@ -104,12 +113,15 @@ Only Tiers 5 and 6 implement `sample_unconditional` and `sample_conditional` ret
 | **Tier 6A-k500** (`w_r N≥500`) | No (2,048 atoms) | 0.00183 | 0.00570 | $5,784 | $9,070 | $10.7/mo | $26,794 |
 | **Tier 6B** Flow (fresh `z_0`) | Yes (4-step Flow) | 0.00357 | 0.00942 | $1,440 | $2,772 | **$4.5/mo** | $12,152 |
 | **Tier 6B** Flow (4k bank) | Cached bank | 0.00165 | 0.00968 | $1,782 | $3,045 | $5.2/mo | $11,314 |
-| **Tier 6C-Compact** (`4.11 MB`) | Yes (within-cell `ξ`) | **0.00124** | 0.00078 | $739 | $1,289 | **$3.6/mo** | **$5,473** |
-| **Tier 6C-Balanced** (`4.74 MB`) | Yes (within-cell `ξ`) | 0.00131 | **0.00068** | $809 | $1,772 | $4.9/mo | $7,511 |
-| **Tier 6C-High** (`5.65 MB`) | Yes (within-cell `ξ`) | 0.00138 | 0.00070 | **$670** | **$1,099** | $3.7/mo | $7,348 |
-| **Tier 6C-Flow** (`4.77 MB`) | Yes (within-cell `ξ`) | 0.00150 | 0.00096 | $988 | $1,749 | $3.8/mo | $8,581 |
-| **Tier 6C-CVFlow-Bal** (`4.74 MB`) | Yes (within-cell `ξ`) | 0.00153 | 0.00084 | $1,190 | $1,463 | $4.8/mo | $6,506 |
-| **Tier 6C-CVFlow-High** (`5.65 MB`) | Yes (within-cell `ξ`) | 0.00154 | 0.00084 | $965 | $1,288 | $5.5/mo | $5,901 |
+| **Tier 6C-Compact** (`4.55 MB`) | Yes (within-cell `ξ`) | 0.00135 | 0.00074 | $699 | **$892** | $1.3/mo | $5,132 |
+| **Tier 6C-Balanced** (`5.17 MB`) | Yes (within-cell `ξ`) | 0.00132 | 0.00070 | $775 | $1,265 | **$1.2/mo** | $3,379 |
+| **Tier 6C-High** (`6.06–6.08 MB`) | Yes (within-cell `ξ`) | 0.00114–0.00133 | **0.00069** | $478\* | $722\* | **$1.0/mo\*** | **$1,905\*** |
+| **Tier 6C-Flow** (`5.20 MB`) | Yes (within-cell `ξ`) | 0.00145 | 0.00089 | **$318** | $897 | $1.2/mo | $6,837 |
+| **Tier 6C-CVFlow-Bal** (`5.17 MB`) | Yes (within-cell `ξ`) | 0.00129 | 0.00077 | $831 | $1,149 | $1.4/mo | **$1,822** |
+| **Tier 6C-CVFlow-High** (`6.06–6.08 MB`) | Yes (within-cell `ξ`) | **0.00118–0.00125** | 0.00072 | $553\* | $746\* | **$0.6/mo\*** | $3,966\* |
+| **Path B (`BayesSeq`, `14.98 MB`)** | Yes (Sequential) | 0.00163 | 0.00089 | $1,110\* | $1,904\* | $1.3/mo\* | $3,472\* |
+
+\*Full-population W1 measured against all `1,343,045` ACS PUMS households in [bayes_seq_bench.md](benchmarks/bayes_seq_bench.md); unmodified `AuditContext` `real_eval` (`20k`) W1 values are also tabulated there alongside `real_eval`'s own subsample distance (`$695 / $1,185 / $1.7 / $2,049`).
 
 ### Conditional CA Audit (`STATE=06 ∧ VEH=2 ∧ ELEP≥$200/mo ∧ MAR=1`, 500 Samples)
 
@@ -120,8 +132,8 @@ Only Tiers 5 and 6 implement `sample_unconditional` and `sample_conditional` ret
 | **Tier 5B-Unified** | `$170,786 / $155,832 (11.8%)` | `$343.7 / $304.3 (8.6%)` | `$746,029 / $733,151 (15.8%)` |
 | **Tier 6A** Direct | `$176,684 / $158,742 (15.8%)` | `$353.4 / $317.1 (13.0%)` | `$693,600 / $644,524 (15.2%)` |
 | **Tier 6B** Flow | `$168,957 / $148,173 (11.8%)` | `$345.5 / $308.1 (7.6%)` | `$618,443 / $537,827 (11.2%)` |
-| **Tier 6C-Balanced** (`4.74 MB`) | `$170,094 / $147,170 (13.0%)` | `$324.1 / $290.0 (7.2%)` | **`$745,158 / $707,000 (21.8%)`** |
-| **Tier 6C-High** (`5.65 MB`) | **`$177,336 / $161,250 (12.2%)`** | **`$341.2 / $290.0 (10.0%)`** | **`$733,874 / $714,000 (18.0%)`** |
+| **Tier 6C-Balanced** (`5.17 MB`) | **`$176,904 / $157,640 (16.4%)`** | **`$341.2 / $300.0 (8.0%)`** | **`$752,588 / $713,000 (19.0%)`** |
+| **Tier 6C-High** (`6.08 MB`) | `$163,432 / $138,990 (13.8%)` | **`$342.7 / $300.0 (9.4%)`** | `$697,152 / $680,000 (16.8%)` |
 
 ---
 
@@ -137,11 +149,14 @@ To catch method-induced biases that marginal metrics miss, `src/synth_audit.rs` 
 | **Tier 6A-k500** | 0.02225 | 0.6040 | 0.04144 | 0.8291 | 52.36% | 0.00581 | 2.51σ | 3.77 / 5.97 | 39.5% | +1.3/+1.6/+0.8/+0.7 | -6.3 / -1.6 / -24.4 |
 | **Tier 6B Flow (4k)** | 0.01633 | 0.5448 | 0.04092 | 0.7807 | 59.65% | 0.00965 | 1.06σ | 3.55 / 5.10 | 49.8% | +0.2/+0.3/+0.1/+0.1 | -14.6 / -8.0 / -30.0 |
 | **Tier 6B-CV 1-Step (pure, 33k)** | 0.01605 | **0.5408** | 0.01734 | 0.8580 | **0.00%** | 0.00080 | 1.05σ | **0.56** / 3.92 | 19.9% | +0.2/-0.1/-0.0/-0.1 | -7.8 / -4.5 / -7.3 |
-| **Tier 6B-CV 1-Step (+1KB struct, 0 cells)** | 0.01647 | 0.5602 | 0.00676 | 0.6643 | **0.00%** | **0.00077** | 1.00σ | **0.56** / 4.08 | 17.6% | +0.2/-0.1/-0.0/+0.1 | -8.1 / -5.6 / -10.6 |
-| **Tier 6C-Balanced** (+Path A) | **0.01574** | 0.5677 | 0.00399 | 0.6464 | **0.00%** | 0.00082 | **0.78σ** | 1.79 / 4.25 | **14.8%** | -0.4/-0.3/-0.2/-0.2 | +0.4 / +2.3 / -16.6 |
-| **Tier 6C-High** (+Path A) | 0.01630 | 0.5595 | 0.00227 | 0.6112 | **0.00%** | 0.00092 | 0.91σ | 1.76 / 4.63 | 16.2% | -0.2/-0.4/-0.2/-0.2 | +0.8 / +1.7 / -6.0 |
-| **Tier 6C-CVFlow-Bal** (`K=96 +BYM2`) | 0.01686 | 0.5795 | 0.00261 | 0.6227 | **0.00%** | 0.00098 | 1.03σ | 1.52 / 4.45 | 20.9% | -0.5/-0.3/-0.1/-0.3 | +4.0 / +3.4 / -14.0 |
-| **Tier 6C-CVFlow-High** (`K=128 +BYM2+ov`) | 0.01625 | 0.5637 | **0.00126** | **0.5326** | **0.00%** | 0.00088 | 0.93σ | 1.53 / **3.79** | 19.2% | **-0.2/-0.4/-0.3/-0.2** | **+2.0 / +0.7 / -5.3** |
+| **Tier 6B-CV 1-Step (+1KB struct, 0 cells)** | 0.01845 | 0.5844 | 0.01464 | 0.7511 | **0.00%** | 0.00092 | 1.12σ | 0.56 / 4.48 | 16.3% | +0.1/-0.3/-0.1/+0.0 | -7.7 / -5.3 / -8.9 |
+| **Tier 6C-Balanced** (`5.17 MB`, batch QMC) | 0.01425 | 0.5566 | 0.00466 | 0.5534 | **0.00%** | 0.00082 | 1.07σ | **0.28 / 3.90** | 15.3% | -0.1/-0.2/-0.0/-0.1 | +1.2 / +1.8 / -16.7 |
+| **Tier 6C-High** (`6.06 MB`, `bayes_seq_bench`) | **0.01415** | 0.5477 | **0.00043** | **0.5199** | **0.00%** | 0.00086 | 0.77σ | **0.28 / 3.93** | **12.9%** | -0.1/-0.2/-0.0/+0.1 | +2.3 / -1.0 / -14.0 |
+| **Tier 6C-CVFlow-Bal** (`5.17 MB`, batch QMC) | 0.01545 | 0.5581 | 0.00061 | **0.5198** | **0.00%** | 0.00087 | 0.82σ | **0.28** / 4.76 | 18.8% | -0.1/-0.2/+0.0/-0.1 | +4.5 / +2.1 / -11.3 |
+| **Tier 6C-CVFlow-High** (`6.06 MB`, `bayes_seq_bench`) | 0.01594 | 0.5499 | 0.00065 | 0.5231 | **0.00%** | **0.00078** | **0.50σ** | **0.28 / 4.00** | 15.4% | **-0.0/+0.0/+0.0/+0.1** | +3.9 / +1.5 / -18.6 |
+| **DP-Tier 6C** (`k=50`, `ε=4.0`, `3.47 MB`) | 0.01665 | 0.5655 | 0.00560 | 0.6793 | **0.00%** | 0.00080 | 1.54σ | 2.49 / 5.88 | 23.5% | — | — |
+| **DP-Tier 6C** (`k=50`, `ε=8.0`, `3.65 MB`) | 0.01688 | 0.5617 | 0.00283 | 0.6535 | **0.00%** | **0.00074** | 1.54σ | 1.28 / 5.37 | 21.7% | — | — |
+| **Path B (`BayesSeq`, `14.98 MB`)** | 0.01454 | **0.5410** | 0.00124 | 0.5618 | **0.00%** | 0.00089 | 0.79σ | 0.57 / 4.07 | 16.4% | -0.3/-0.4/-0.2/-0.1 | -5.3 / -4.2 / -9.6 |
 
 The Path A upgrades in `src/tensor_t6_cell.rs` and `src/geo_icar.rs` (`+0.01 MB` total) eliminated the five primary bias leaks exposed by the baseline audit:
 1. **Hierarchical `STATE -> PUMA` sampling:** Conditioning `PUMA` on `drawn_state` via `StanBym2GeoLayer`'s Sinkhorn-IPF table reduced impossible `(STATE, PUMA)` combinations from `58.39%` to `0.00%` and cut top-20 `(STATE, PUMA)` sample relative error from `43.8%` to `15.7–21.5%` (matching the `20.4%` real MC floor).
@@ -152,8 +167,19 @@ The Path A upgrades in `src/tensor_t6_cell.rs` and `src/geo_icar.rs` (`+0.01 MB`
 
 6. **CV-inspired flow super-resolution (`Tier 6B-CV 1-Step` & `Tier 6C-CVFlow`):** Scaling the legacy Tier 6B checkpoint from `4k` to `32k` barely moved accuracy (`11.01% -> 10.63%` 2-way, `20.96% -> 21.05%` 3-way), isolating generator blur as the main bottleneck. Replacing the flat 4-step Heun generator with a `K = 516` pure-state coarse pyramid + 1-step conditional AdaLN residual flow (`Tier 6B-CV`, `2.27 MB`, `0` cells) plus `+1 KB` zero-cell structural rules cut 3-way SQL error from `20.96%` to `9.66%` (`202 µs` via unbiased two-pass Mipmap LOD scanning `12.1%` of `33,024` atoms), dropped `GROUP BY STATE` MAE from `368.0` to `136.4 HHs`, and dropped `NL GBDT pMSE` from `0.04092` to `0.00676` (`0.6643` AUC, `0.00%` invalid `(STATE, PUMA)`). Building `Tier 6C` on top of `Tier 6B-CV`'s `V_stan` basis (`Tier 6C-CVFlow-High`, `5.65 MB`) set new bests in `NL GBDT pMSE` (`0.00126`, `0.5326` AUC vs `0.4940` real floor), 3-way Rel% (`6.18%`), 4-way HH MAE (`96.2`), `GROUP BY STATE` (`168.2 HHs`), `HI 5-way` (`16.5%`), and `TX PUMA_00100` (`12.3%`).
 
+7. **Head-to-head Path B (`BayesSeq`) vs. upgraded Tier 6C (`src/tensor_t6_cell.rs`, `src/geo_icar.rs`, `docs/benchmarks/bayes_seq_bench.md`):** Upgrading Tier 6C with five `k_min = 500`-compliant components (`+0.41 MB`, from `5.65 MB` to `6.06 MB`) closed every remaining gap to Path B (`14.98 MB`, `57.9s` build, no `k_min` floor):
+   - **Non-parametric continuous rounding heaps + Step 2b PAVA bands + PMI dominance:** `ContTargetAtomTable` preserves ACS PUMS rounding heaps (`VALP` top-8 heaps `28.74%` on `20k` / `28.02%` on `100k` vs `27.51%` real; `$500k` `3.91%` vs `3.84%`; `$1.0M` `1.59%` vs `1.65%`; `ELEP` `$10` grid `99.81%`), while `ContDominanceRule` enforces `100.00%` `PINCP <= HINCP` and `100.00%` `NP=1 => PINCP == HINCP` (vs `99.34% / 99.91%` for Path B) and folds `k_min`-safe `!NP_1` empirical PMI (`360 B`) into Sinkhorn coupling. Against the full `1,343,045`-row population, Tier 6C-High (`20k` draw) scores `W1 = $478 / $722 / $1.0 / $1,905` (`PINCP / HINCP / ELEP / VALP`), `1.3–2.6×` closer than Path B (`$1,110 / $1,904 / $1.3 / $3,472`).
+   - **Hybrid direct+SVD BYM2 PUMA logits + zero-Jensen `col_geo_alpha`:** Adding `480`-column direct PUMA residual logits plus rank-8 SVD cut `10-Sm-St` analytic MAE from `1.76` to `0.28 pp` (Path B: `0.57 pp`), cut `GROUP BY STATE` MAE from `200.5` to `94.3 HHs` (`73.8 HHs` on `6C-CVFlow-High`, `2.9–3.5 ms` vs Path B `112.5 HHs` in `104.1 ms`), and outperformed Path B on all five rare 5/6-way slices (`3.0 / 6.2 / 3.1 / 3.5 / 19.6%` vs `5.5 / 7.8 / 13.9 / 9.3 / 20.5%`).
+   - **Zero-drift `StructuralGraph` Phase-1/Phase-2 couplings + 3-stage QMC batch sampling:** Compact `k_min`-safe 2-D Sinkhorn couplings (including `HINS3 -> R65`, `NWAB -> NWLA`, `NP -> NPF`, `HHT -> HHT2`) and Phase-2 conditional tables (`POVPIP`, `OCPIP`, `GRPIP`, `WAGP`, `PERNP`, `SSP`, `TAXAMT`, `GRNTP`, `ELEFP`) reduced Tier 6C-High's held-out GBDT discriminator to `0.00043` pMSE / `0.5199` AUC (matching the `0.00048` real held-out MC floor, `2.9×` below Path B's `0.00124` / `0.5618`), lowered `Lin pMSE` to `0.01415` (Path B: `0.01454`), cut `1-Way MAE` to `0.00114` (Path B: `0.00163`), and brought `20k` unconditional sampling to `69–75 ms` (`3.5–3.8 µs/person`) and `1k` conditional CA sampling to `7–8 ms` (`2.1–2.4×` faster than Path B's `17 ms`), with `12.9%` Top-20 `(STATE, PUMA)` error (Path B: `16.4%`) and `3.93 pp` 10-small-state sample MAE (Path B: `4.07 pp`). Linear AUC (`0.5477` vs Path B `0.5410`) reflects the `354` sub-`500` `(STATE, PUMA)` cells folded into `PUMA_OTHER` by strict `k_min = 500` privacy.
+   - **Fast Bayesian posterior UQ (`sample_posterior_tables`):** On the identical disjoint 50/50 split (`M = 20` posterior replicates across 45 small-state and rare targets), Tier 6C-High drew 20 posterior tables in `732 ms` and evaluated all `45 × 20` CIs in `919 ms` (`1,651 ms` total vs `4,105 ms` for Path B), with sharper parameter SD (`8.01%` vs `13.79%`) and calibrated predictive coverage (`41/45 = 91.1%` at 90%, `44/45 = 97.8%` at 95%, `5/5` rare slices covered vs Path B `41/45`, `43/45`, `5/5`).
+
+8. **Provably Differentially Private Tier 6C (`DP-Tier6C`, `src/dp.rs`, `src/tensor_t6_cell.rs`, `src/geo_icar.rs`, `docs/benchmarks/dp_tier6c_bench.md`):** `StanResidualCellTable::build_dp` constructs a complete Tier 6C model directly from raw `BitTable` through a hard-enforced `DpBudgetLedger` with zero non-private checkpoints, certifying bounded (replace-one) exact $\mu$-GDP ($\varepsilon_{\text{GDP}}(\delta=10^{-6}) \le \varepsilon_{\text{target}}$) alongside conservative Canonne–Kamath–Steinke (2020) and Bun–Steinke (2016) $\rho$-zCDP bounds while enforcing a minimum noisy cell/PUMA/heap floor of `k_min >= 50`.
+   - **Opposing levers (`k_min` vs. DP noise):** Sweeping `k_min in {50, 100, 250, 500}` at fixed `ε = 4.0` (`δ = 10⁻⁶`, `11.4–12.7s` build) isolates the trade-off between lowering the aggregation floor and hitting the DP noise floor. Dropping `k_min` from `500` to `50..100` unlocks `967` active `(STATE, PUMA)` pairs instead of `656` (`+47%` geographic support with `0.00%` invalid pairs via Bonferroni thresholding on the full public `51×89` grid), improves `GROUP BY STATE` MAE (`195.1 -> 167.7–172.7 HHs`), `Lin AUC` (`0.5983 -> 0.5563–0.5655`), and `CA PUMA_00700` error (`86.9%` suppression bias at `k=500` down to `6.4–24.0%` at `k=50..100`). Pushing leaf count beyond `~1,000` (`d=11` producing `1,493` leaves) degrades every SQL and rare-slice metric (`2-way 8.07 -> 8.65%`, `3-way 10.29 -> 11.59%`, `Rare avg 29.0 -> 38.4%`) and grows footprint (`3.47 -> 4.81 MB`). Keeping `d = 10` (`~980` 2-level DP K-Means cells) with `k_min = 50..100` sits at the Pareto knee.
+   - **Privacy-utility scaling and comparison to non-DP baselines:** Across all 10 tested `(k_min, ε)` points (`ε in {1, 2, 4, 8}`), `DP-Tier6C` keeps `100.0%` `NativePerson` validity, `0.00%` impossible `(STATE, PUMA)` pairs, `100.00%` `PINCP <= HINCP`, `100.00%` `NP_1 => PINCP == HINCP`, `100.0%` `$10` `ELEP` grid adherence, `VALP` top-8 rounding heaps within `0.8 pp` of ACS truth (`27.0–28.3%` vs `27.5%`), and `NL GBDT pMSE` in `0.0025–0.0088`. At `k_min = 50, ε = 4.0` (`3.47 MB`, `12.5s` build, `358 µs/q`), `DP-Tier6C` outperforms non-DP Path B SIS (`14.98 MB`, `57.9s`, `4,113 µs/q`) on 2/3/4-way SQL and `SUM(ELEP)` (`8.07/10.29/11.46/5.78%` vs `9.94/15.73/16.00/8.14%`), `1-Way MAE` (`0.00136` vs `0.00163`), `PairCov RMSE` (`0.00080` vs `0.00089`), and full-population continuous `W1` (`$671/$643/$0.7/$3,095` vs `$1,110/$1,904/$1.3/$3,472`). At `ε = 8.0`, rare 5/6-way mean error reaches `12.0%` (`NL pMSE = 0.00283`, `PairCov = 0.00074`).
+   - **DP posterior UQ:** Inflating `sample_posterior_tables` draws by exact M4b/M6b/M6a1 DP noise variances widens credible intervals monotonically as `ε` tightens (`mean_param_SD = 29.07%` at `ε = 4.0` vs `44.13%` at `ε = 1.0`, achieving `39/45 = 87%` at 90% and `41/45 = 91%` at 95% out-of-sample coverage at `ε = 1.0` in `74 ms` for 20 draws).
+
 ---
 
 ## 7. Reproducing the Analysis
 
-See [scripts/recreate_analysis.sh](../scripts/recreate_analysis.sh) for the complete reproducible pipeline covering ACS PUMS ingestion, Python MLX training (`Tier 5-Unified`, `Tier 6A`, `Tier 6A-k500`, `Tier 6B`, `Tier 6B-CV 1-Step`), synthetic verification fixtures, `cargo test --release` (45/45 tests across 17 suites), the flow super-resolution benchmark (`flow_superres_bench`), the Path C synthetic-bias audit (`synth_bias_audit`), and all Rust benchmark binaries.
+See [scripts/recreate_analysis.sh](../scripts/recreate_analysis.sh) for the complete reproducible pipeline covering ACS PUMS ingestion, Python MLX training (`Tier 5-Unified`, `Tier 6A`, `Tier 6A-k500`, `Tier 6B`, `Tier 6B-CV 1-Step`), synthetic verification fixtures, `cargo test --release` (56/56 tests across 19 suites, including `dp_tier6c_tests`), the provably DP Tier 6C frontier benchmark (`dp_tier6c_bench`), the Path B vs. Tier 6C benchmark (`bayes_seq_bench`), the flow super-resolution benchmark (`flow_superres_bench`), the Path C synthetic-bias audit (`synth_bias_audit`), and all Rust benchmark binaries.

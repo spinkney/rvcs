@@ -540,6 +540,54 @@ pub struct StanTensorTable {
 }
 
 impl StanTensorTable {
+    /// Construct a 100% synthetic `rank_r = 1` [`StanTensorTable`] purely from differentially private
+    /// global 1-way statistics (`M1`) and public [`NativeSchema`] — zero disk checkpoints loaded!
+    pub fn from_dp_global(
+        mut schema: NativeSchema,
+        global_col_means: Vec<f32>,
+        global_target_means: Vec<f32>,
+        cat_class_priors: Vec<f32>,
+        global_cont_dists: Vec<HurdleLogNormalMix>,
+    ) -> Self {
+        schema.rebuild_indices();
+        let rank_r = 1usize;
+        let weights = vec![1.0f32];
+        let weights_f64 = vec![1.0f64];
+        let cat_probs_col = cat_class_priors.clone();
+        let cont_dists: Vec<Vec<HurdleLogNormalMix>> = global_cont_dists
+            .into_iter()
+            .map(|d| vec![d])
+            .collect();
+        let target_scales = compute_target_scales(
+            &schema,
+            &weights_f64,
+            &cont_dists,
+            &global_target_means,
+        );
+        let global_col_logit_cal = vec![0.0f64; schema.num_cols];
+        let payload_compressed_bytes =
+            global_col_means.len() * 4 + global_target_means.len() * 4 + cat_class_priors.len() * 4;
+
+        Self {
+            kind: "dp_tier6c_global_backbone".to_string(),
+            schema,
+            config: serde_json::json!({ "dp": true }),
+            metrics: serde_json::json!({}),
+            rank_r,
+            weights,
+            weights_f64,
+            cat_probs_col,
+            cont_dists,
+            target_scales,
+            global_col_logit_cal,
+            global_col_means,
+            global_target_means,
+            cat_class_priors,
+            payload_compressed_bytes,
+            flow_generator: None,
+        }
+    }
+
     /// Load a `.cpkt6` checkpoint (`direct_stan_tensor` or `neural_flow_stan_tensor`).
     /// For `neural_flow_stan_tensor`, materializes `flow_bank_r` stratified antithetic QMC draws
     /// (default `4096`) into the exact same L1-cached `StanTensorTable` using NEON `dot4_f32`.

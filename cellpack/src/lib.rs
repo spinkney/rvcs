@@ -1,5 +1,6 @@
 pub mod atg;
 pub mod audit;
+pub mod bayes_seq;
 pub mod bounds;
 pub mod cell;
 pub mod cli;
@@ -8,6 +9,7 @@ pub mod dae_global;
 pub mod dae_model;
 pub mod dataset;
 pub mod diffusion_cell;
+pub mod dp;
 pub mod flow_superres;
 pub mod geo_icar;
 pub mod gp_cell;

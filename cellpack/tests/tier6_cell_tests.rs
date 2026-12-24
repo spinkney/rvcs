@@ -244,6 +244,8 @@ fn tier6c_cell_residual_blocks_recover_local_multiway_continuous_and_preserve_in
         geo_puma_prof_beta: 0.0,
         geo_puma_gamma: 0.0,
         latent_t_df: 0.0,
+        enable_geo_residual_logits: false,
+        geo_puma_logit_rank: 0,
     };
     let cfg_with_res = StanResidualCellConfig {
         stan_subspace_dim: 8,
@@ -671,6 +673,8 @@ fn laplace_tilted_probit_and_loading_override_recover_extreme_rare_tails() {
         geo_puma_prof_beta: 0.0,
         geo_puma_gamma: 0.0,
         latent_t_df: 0.0,
+        enable_geo_residual_logits: false,
+        geo_puma_logit_rank: 0,
     };
     let cfg_with_ov = StanResidualCellConfig {
         loading_ov_max_cols: 6,
@@ -1135,4 +1139,475 @@ fn path_a_hierarchical_state_puma_sampling_produces_zero_invalid_pairs() {
     }
     assert!(with_puma > 1_200, "expected most samples to draw valid explicit PUMA, got {with_puma}");
     assert_eq!(invalid, 0, "hierarchical STATE->PUMA sampler produced {invalid} invalid pairs!");
+}
+
+#[test]
+fn tier6c_nonparam_heaps_dominance_structural_couplings_and_batch_qmc() {
+    // End-to-end verification of Tier 6C's non-parametric continuous heaps (`ContTargetAtomTable`),
+    // Step 2b PAVA nested survival bands, continuous dominance + `NP_1` Bayes conditioning +
+    // `!NP_1` empirical PMI (`ContDominanceRule`), small high-NMI Phase-1 2-D Sinkhorn coupling
+    // (`Phase1CatPairCalib`), and Phase-2 `refined_interval` `Phase2CatCondTable` + `cont_zero`!
+    let mut rng = ChaCha8Rng::seed_from_u64(2026_1234);
+    let n = 24_000usize;
+    let col_specs = [
+        // Phase-1 small high-NMI pair A (k=3) -> B (k=2) with NO hard exclusion rules
+        ("A_0", "A", "0"),
+        ("A_1", "A", "1"),
+        ("A_2", "A", "2"),
+        ("B_0", "B", "0"),
+        ("B_1", "B", "1"),
+        // Equality trigger EQ (k=2): EQ_1 => Y_LO == min(Y_HI, 250_000)
+        ("EQ_0", "EQ", "0"),
+        ("EQ_1", "EQ", "1"),
+        // Continuous target Y_LO (max=250_000): disjoint bins
+        ("YLO_bin_lt_50k", "YLO", "lt_50000"),
+        ("YLO_bin_50k_to_120k", "YLO", "50000_to_120000"),
+        ("YLO_bin_120k_to_200k", "YLO", "120000_to_200000"),
+        ("YLO_bin_ge_200k", "YLO", "ge_200000"),
+        // Continuous target Y_HI (max=350_000): disjoint bins + nested >= thresholds
+        ("YHI_bin_lt_50k", "YHI", "lt_50000"),
+        ("YHI_bin_50k_to_100k", "YHI", "50000_to_100000"),
+        ("YHI_bin_100k_to_200k", "YHI", "100000_to_200000"),
+        ("YHI_bin_ge_200k", "YHI", "ge_200000"),
+        ("YHI_ge_50000", "YHI", ">=50000"),
+        ("YHI_ge_100000", "YHI", ">=100000"),
+        ("YHI_ge_200000", "YHI", ">=200000"),
+        // Phase-2 derived refined_interval ratio RAT (k=4: NA, low, mid, high + cumulative >=mid)
+        ("RAT_NA", "RAT", "NA"),
+        ("RAT_bin_lt_20", "RAT", "lt_20"),
+        ("RAT_bin_20_to_40", "RAT", "20_to_40"),
+        ("RAT_bin_ge_40", "RAT", "ge_40"),
+        ("RAT_ge_20", "RAT", ">=20"),
+    ];
+    let c = col_specs.len();
+    let wpr = c.div_ceil(64);
+    let mut words = vec![0u64; n * wpr];
+    let mut y_lo_vec = vec![0.0f32; n];
+    let mut y_hi_vec = vec![0.0f32; n];
+    let max_lo = 250_000.0f64;
+    let max_hi = 350_000.0f64;
+
+    let mut true_heap_150k = 0usize;
+    let mut true_a0_b1 = 0usize;
+    let mut true_cap_both = 0usize;
+    let mut true_hi_ge_100k = 0usize;
+    let mut true_rat_ge_40 = 0usize;
+
+    for r in 0..n {
+        let z = cellpack::native_schema::box_muller(&mut rng);
+        // Strong non-zero-rule A (k=3) -> B (k=2) coupling
+        let a_st = if z < -0.5 { 0 } else if z < 0.6 { 1 } else { 2 };
+        let p_b1 = match a_st {
+            0 => 0.04,
+            1 => 0.45,
+            _ => 0.94,
+        };
+        let b_st = if rng.gen_range(0.0..1.0) < p_b1 { 1 } else { 0 };
+        if a_st == 0 && b_st == 1 {
+            true_a0_b1 += 1;
+        }
+        let eq1 = rng.gen_range(0.0..1.0) < (1.0 / (1.0 + (0.9 + 0.7 * z).exp()));
+
+        // Y_HI with 8% zero mass (>= 2*min_cell_size), 15% exact $150,000 rounding heap, and 12% right-censored $350,000 cap
+        let u_hi = norm_cdf(0.75 * z - if eq1 { 0.55 } else { -0.25 } + 0.55 * cellpack::native_schema::box_muller(&mut rng));
+        let y_hi_dol = if u_hi < 0.08 {
+            0.0
+        } else if u_hi >= 0.88 {
+            max_hi
+        } else if (0.58..0.73).contains(&u_hi) {
+            true_heap_150k += 1;
+            150_000.0
+        } else {
+            (u_hi * 330_000.0).clamp(2_000.0, 345_000.0)
+        };
+        let y_lo_dol = if eq1 {
+            y_hi_dol.min(max_lo)
+        } else if y_hi_dol <= 0.0 || rng.gen_range(0.0..1.0) < 0.08 {
+            0.0
+        } else {
+            (y_hi_dol * rng.gen_range(0.30..0.95)).min(max_lo)
+        };
+        if y_lo_dol >= max_lo - 1.0 && y_hi_dol >= max_hi - 1.0 {
+            true_cap_both += 1;
+        }
+        if y_hi_dol >= 100_000.0 {
+            true_hi_ge_100k += 1;
+        }
+        let y_lo_n = (y_lo_dol / max_lo).clamp(0.0, 1.0);
+        let y_hi_n = (y_hi_dol / max_hi).clamp(0.0, 1.0);
+        y_lo_vec[r] = y_lo_n as f32;
+        y_hi_vec[r] = y_hi_n as f32;
+
+        let mut set = |col: usize| words[r * wpr + (col >> 6)] |= 1u64 << (col & 63);
+        set(a_st);
+        set(3 + b_st);
+        set(if eq1 { 6 } else { 5 });
+        if y_lo_dol < 50_000.0 {
+            set(7);
+        } else if y_lo_dol < 120_000.0 {
+            set(8);
+        } else if y_lo_dol < 200_000.0 {
+            set(9);
+        } else {
+            set(10);
+        }
+        if y_hi_dol < 50_000.0 {
+            set(11);
+        } else if y_hi_dol < 100_000.0 {
+            set(12);
+        } else if y_hi_dol < 200_000.0 {
+            set(13);
+        } else {
+            set(14);
+        }
+        if y_hi_dol >= 50_000.0 { set(15); }
+        if y_hi_dol >= 100_000.0 { set(16); }
+        if y_hi_dol >= 200_000.0 { set(17); }
+
+        if y_hi_dol <= 0.0 {
+            set(18); // RAT_NA iff Y_HI <= 0
+        } else if y_hi_dol >= 150_000.0 {
+            set(19); // RAT < 20
+        } else if y_hi_dol >= 70_000.0 {
+            set(20); // RAT 20..40
+            set(22); // RAT >= 20
+        } else {
+            set(21); // RAT >= 40
+            set(22); // RAT >= 20
+            true_rat_ge_40 += 1;
+        }
+    }
+
+    let columns: Vec<ColumnMeta> = col_specs
+        .iter()
+        .enumerate()
+        .map(|(id, &(name, attr, raw_v))| ColumnMeta {
+            id,
+            name: name.into(),
+            raw_attribute: attr.into(),
+            raw_value: raw_v.into(),
+            subset_id: 0,
+        })
+        .collect();
+    let table = BitTable {
+        name: "synth_t6c_nonparam_struct".into(),
+        num_rows: n,
+        num_cols: c,
+        words_per_row: wpr,
+        words,
+        columns,
+        subsets: vec![SubsetMeta { id: 0, name: "all".into(), description: "all".into(), col_start: 0, col_end: c }],
+        excluded_identifiers: vec![],
+        target_meta: vec![
+            TargetMeta { id: 0, name: "YLO".into(), min_val: 0.0, max_val: max_lo },
+            TargetMeta { id: 1, name: "YHI".into(), min_val: 0.0, max_val: max_hi },
+        ],
+        targets: vec![y_lo_vec, y_hi_vec],
+    };
+    let schema = NativeSchema::from_bittable(&table).unwrap();
+    let r_atoms = 8usize;
+    let weights = vec![1.0f32 / r_atoms as f32; r_atoms];
+    let mut cat_probs_col = vec![0.0f32; schema.total_cat_classes * r_atoms];
+    for (cp, &ai) in schema.cat_attr_indices.iter().enumerate() {
+        let k = schema.attributes[ai].num_classes;
+        let off = schema.cat_class_offsets[cp];
+        for s in 0..k {
+            for r_i in 0..r_atoms {
+                let bit = ((r_i >> (cp % 3)) & 1) == 1;
+                let hi_state = s >= k / 2;
+                let jitter = if bit == hi_state { 1.35 } else { 0.65 };
+                cat_probs_col[(off + s) * r_atoms + r_i] = (jitter / k as f64) as f32;
+            }
+        }
+    }
+    let dist = HurdleLogNormalMix::from_raw_outputs(&[-3.0, 0.0, 0.0, -0.9, -0.3, -0.8, -0.8], false);
+    let base = Arc::new(StanTensorTable {
+        kind: "direct_stan_tensor".into(),
+        schema: schema.clone(),
+        config: serde_json::json!({}),
+        metrics: serde_json::json!({}),
+        rank_r: r_atoms,
+        weights_f64: weights.iter().map(|&w| w as f64).collect(),
+        weights,
+        cat_probs_col,
+        cont_dists: vec![vec![dist.clone(); r_atoms], vec![dist; r_atoms]],
+        target_scales: vec![1.0, 1.0],
+        global_col_logit_cal: vec![0.0; c],
+        global_col_means: table.col_means().into_iter().map(|v| v as f32).collect(),
+        global_target_means: vec![0.35, 0.45],
+        cat_class_priors: vec![1.0 / schema.total_cat_classes.max(1) as f32; schema.total_cat_classes],
+        payload_compressed_bytes: 512,
+        flow_generator: None,
+    });
+    // Partition with real Doob tree (`k_min = 500`, `n = 24,000 >= 20,000`)
+    let sketch = compute_weighted_pca_sketch(&table, 6, None, 1, 42);
+    let part = partition_doob_tree(
+        &sketch,
+        DoobTreeConfig {
+            k_min: 500,
+            max_cells: None,
+            target_sketch_mse: None,
+        },
+    );
+    let cfg = StanResidualCellConfig {
+        stan_subspace_dim: 12,
+        glob_res_rank: 4,
+        enable_bym2_geo: false,
+        ..StanResidualCellConfig::default()
+    };
+    let t6c = StanResidualCellTable::build(&table, &part, base, cfg).unwrap();
+    assert!(t6c.min_cell_size() >= 500);
+    assert!(t6c.total_compressed_bytes() > 0);
+
+    let n_s = 10_000usize;
+    let samps = t6c.sample_unconditional_batch(n_s, 2026_7777);
+    assert_eq!(samps.len(), n_s);
+
+    let cpos_lo = schema.target_to_cont_pos[0].unwrap();
+    let cpos_hi = schema.target_to_cont_pos[1].unwrap();
+    let (mut n_le, mut n_eq_tot, mut n_eq_ok) = (0usize, 0usize, 0usize);
+    let (mut s_heap_150k, mut s_a0_b1, mut s_cap_both, mut s_hi_ge_100k, mut s_rat_ge_40) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut n_hi_zero, mut n_hi_zero_rat_na, mut n_hi_pos, mut n_hi_pos_rat_na) =
+        (0usize, 0usize, 0usize, 0usize);
+
+    for p in &samps {
+        assert!(p.verify_encoding_invariants(&schema));
+        let bw = p.to_bit_words(&schema);
+        let bit = |col: usize| ((bw[col >> 6] >> (col & 63)) & 1) != 0;
+        let ylo = p.cont_values_norm[cpos_lo] * max_lo;
+        let yhi = p.cont_values_norm[cpos_hi] * max_hi;
+        if ylo <= yhi + 1.0 {
+            n_le += 1;
+        }
+        if bit(6) {
+            n_eq_tot += 1;
+            if (ylo - yhi.min(max_lo)).abs() < 2.0 {
+                n_eq_ok += 1;
+            }
+        }
+        if (yhi - 150_000.0).abs() < 50.0 {
+            s_heap_150k += 1;
+        }
+        if bit(0) && bit(4) {
+            s_a0_b1 += 1;
+        }
+        if ylo >= max_lo - 1.0 && yhi >= max_hi - 1.0 {
+            s_cap_both += 1;
+        }
+        if yhi >= 100_000.0 {
+            s_hi_ge_100k += 1;
+        }
+        if bit(21) {
+            s_rat_ge_40 += 1;
+        }
+        if yhi <= 0.0 {
+            n_hi_zero += 1;
+            if bit(18) {
+                n_hi_zero_rat_na += 1;
+            }
+        } else {
+            n_hi_pos += 1;
+            if bit(18) {
+                n_hi_pos_rat_na += 1;
+            }
+        }
+    }
+
+    // 1. Exact continuous dominance & equality trigger invariants
+    assert_eq!(n_le, n_s, "YLO <= YHI dominance violated on {} rows", n_s - n_le);
+    assert!(n_eq_tot > 1_000 && n_eq_ok == n_eq_tot, "EQ_1 => YLO==min(YHI,250k) violated: {n_eq_ok}/{n_eq_tot}");
+
+    // 2. Non-parametric rounding-heap preservation (`$150k` exact point mass >= k_min!)
+    let tr_hp = true_heap_150k as f64 / n as f64;
+    let sy_hp = s_heap_150k as f64 / n_s as f64;
+    assert!((sy_hp - tr_hp).abs() < 0.025, "rounding heap $150k drifted: true={tr_hp:.4} syn={sy_hp:.4}");
+
+    // 3. Step 2b PAVA nested survival threshold calibration (`YHI >= 100k`)
+    let tr_100 = true_hi_ge_100k as f64 / n as f64;
+    let sy_100 = s_hi_ge_100k as f64 / n_s as f64;
+    assert!((sy_100 - tr_100).abs() < 0.020, "YHI>=100k drifted: true={tr_100:.4} syn={sy_100:.4}");
+
+    // 4. Small high-NMI Phase-1 coupling (`A -> B`) and `!EQ_1` cap-coupling (`joint_pmi_i8`)
+    let tr_ab = true_a0_b1 as f64 / n as f64;
+    let sy_ab = s_a0_b1 as f64 / n_s as f64;
+    assert!((sy_ab - tr_ab).abs() < 0.020, "A_0 & B_1 coupling drifted: true={tr_ab:.4} syn={sy_ab:.4}");
+    let tr_cb = true_cap_both as f64 / n as f64;
+    let sy_cb = s_cap_both as f64 / n_s as f64;
+    assert!((sy_cb - tr_cb).abs() < 0.025, "CAP_YLO & CAP_YHI coupling drifted: true={tr_cb:.4} syn={sy_cb:.4}");
+
+    // 5. Phase-2 derived refined_interval `RAT` exact zero-trigger & marginal fidelity
+    assert!(n_hi_zero > 50 && n_hi_zero_rat_na == n_hi_zero, "YHI<=0 => RAT_NA violated: {n_hi_zero_rat_na}/{n_hi_zero}");
+    assert_eq!(n_hi_pos_rat_na, 0, "YHI>0 => !RAT_NA violated: {n_hi_pos_rat_na}/{n_hi_pos}");
+    let tr_r40 = true_rat_ge_40 as f64 / n as f64;
+    let sy_r40 = s_rat_ge_40 as f64 / n_s as f64;
+    assert!((sy_r40 - tr_r40).abs() < 0.025, "RAT>=40 drifted: true={tr_r40:.4} syn={sy_r40:.4}");
+}
+
+#[test]
+fn tier6c_posterior_uq_tables_and_batch_geo_stratification_are_well_calibrated() {
+    // 12 contiguous US states + 4 PUMAs + binary feature with strong state/PUMA variation;
+    // verify `sample_posterior_tables` posterior CIs and `sample_unconditional_batch` geo stratification!
+    let fips = ["01", "04", "06", "08", "12", "13", "28", "32", "35", "41", "47", "49"];
+    let pumas = ["00100", "00200", "00300", "00400"];
+    let mut columns = Vec::new();
+    for &st in &fips {
+        columns.push(ColumnMeta {
+            id: columns.len(),
+            name: format!("STATE_{st}"),
+            raw_attribute: "STATE".into(),
+            raw_value: st.into(),
+            subset_id: 0,
+        });
+    }
+    for &pu in &pumas {
+        columns.push(ColumnMeta {
+            id: columns.len(),
+            name: format!("PUMA_{pu}"),
+            raw_attribute: "PUMA".into(),
+            raw_value: pu.into(),
+            subset_id: 0,
+        });
+    }
+    columns.push(ColumnMeta {
+        id: columns.len(),
+        name: "HIGH_1".into(),
+        raw_attribute: "HIGH".into(),
+        raw_value: "1".into(),
+        subset_id: 0,
+    });
+    columns.push(ColumnMeta {
+        id: columns.len(),
+        name: "HIGH_0".into(),
+        raw_attribute: "HIGH".into(),
+        raw_value: "0".into(),
+        subset_id: 0,
+    });
+    let num_cols = columns.len();
+    let n = 12_000usize;
+    let mut words = vec![0u64; n];
+    let mut rng = ChaCha8Rng::seed_from_u64(88_991);
+    for r in 0..n {
+        let si = r % fips.len();
+        let pi = (si + (r / fips.len()) % 2) % pumas.len();
+        let mut w = (1u64 << si) | (1u64 << (fips.len() + pi));
+        let p_hi = if si % 3 == 0 {
+            if pi % 2 == 0 { 0.80 } else { 0.45 }
+        } else if pi % 2 == 0 {
+            0.35
+        } else {
+            0.15
+        };
+        if rng.gen_range(0.0..1.0) < p_hi {
+            w |= 1u64 << (fips.len() + pumas.len());
+        } else {
+            w |= 1u64 << (fips.len() + pumas.len() + 1);
+        }
+        words[r] = w;
+    }
+    let table = BitTable {
+        name: "synth_t6c_uq_geo".into(),
+        num_rows: n,
+        num_cols,
+        words_per_row: 1,
+        subsets: vec![SubsetMeta { id: 0, name: "all".into(), description: "all".into(), col_start: 0, col_end: num_cols }],
+        columns,
+        excluded_identifiers: vec![],
+        target_meta: vec![],
+        words,
+        targets: vec![],
+    };
+    let schema = NativeSchema::from_bittable(&table).unwrap();
+    let r_atoms = 12usize;
+    let weights = vec![1.0f32 / r_atoms as f32; r_atoms];
+    let mut cat_probs_col = vec![0.0f32; schema.total_cat_classes * r_atoms];
+    for (cp, &ai) in schema.cat_attr_indices.iter().enumerate() {
+        let k = schema.attributes[ai].num_classes;
+        let off = schema.cat_class_offsets[cp];
+        for s in 0..k {
+            for r_i in 0..r_atoms {
+                let jitter = if (s + r_i) % 2 == 0 { 1.3 } else { 0.7 };
+                cat_probs_col[(off + s) * r_atoms + r_i] = (jitter / k as f64) as f32;
+            }
+        }
+    }
+    let base = Arc::new(StanTensorTable {
+        kind: "direct_stan_tensor".into(),
+        schema: schema.clone(),
+        config: serde_json::json!({}),
+        metrics: serde_json::json!({}),
+        rank_r: r_atoms,
+        weights_f64: weights.iter().map(|&w| w as f64).collect(),
+        weights,
+        cat_probs_col,
+        cont_dists: vec![],
+        target_scales: vec![],
+        global_col_logit_cal: vec![0.0; num_cols],
+        global_col_means: table.col_means().into_iter().map(|v| v as f32).collect(),
+        global_target_means: vec![],
+        cat_class_priors: vec![1.0 / schema.total_cat_classes.max(1) as f32; schema.total_cat_classes],
+        payload_compressed_bytes: 512,
+        flow_generator: None,
+    });
+    let part = cellpack::partition::PartitionResult {
+        cells: (0..24).map(|ci| ((ci * 500)..((ci + 1) * 500)).collect()).collect(),
+        diagnostics: cellpack::partition::PartitionDiagnostics {
+            method: "twentyfour_cells".into(),
+            num_cells: 24,
+            min_cell_size: 500,
+            max_cell_size: 500,
+            sketch_primal_sse: 0.0,
+            sketch_dual_lb: None,
+            duality_gap_abs: None,
+            duality_gap_rel: None,
+            max_cell_radius: 0.0,
+            mwu_rounds_max_bound: vec![],
+        },
+    };
+    let cfg = StanResidualCellConfig {
+        stan_subspace_dim: 12,
+        glob_res_rank: 4,
+        enable_bym2_geo: true,
+        geo_max_cell_states: 12,
+        ..StanResidualCellConfig::default()
+    };
+    let t6c = StanResidualCellTable::build(&table, &part, base, cfg).unwrap();
+
+    // 1. Batch QMC sampling: zero invalid (STATE, PUMA) pairs + exact state balance
+    let samps = t6c.sample_unconditional_batch(6_000, 2026_5555);
+    let mut st_cnt = vec![0usize; fips.len()];
+    let mut invalid_sp = 0usize;
+    for p in &samps {
+        assert!(p.verify_encoding_invariants(&schema));
+        let bw = p.to_bit_words(&schema);
+        let si = (0..fips.len()).find(|&s| ((bw[0] >> s) & 1) != 0).unwrap();
+        let pi = (0..pumas.len()).find(|&q| ((bw[0] >> (fips.len() + q)) & 1) != 0).unwrap();
+        st_cnt[si] += 1;
+        if pi != si % pumas.len() && pi != (si + 1) % pumas.len() {
+            invalid_sp += 1;
+        }
+    }
+    assert_eq!(invalid_sp, 0, "batch QMC produced {invalid_sp} invalid (STATE, PUMA) pairs");
+    for (si, &cnt) in st_cnt.iter().enumerate() {
+        let p_est = cnt as f64 / 6_000.0;
+        assert!((p_est - 1.0 / 12.0).abs() < 0.015, "state {si} balance drifted: {p_est:.4}");
+    }
+
+    // 2. Posterior UQ replicates (`sample_posterior_tables`): finite positive posterior SD and calibrated mean
+    let posts = t6c.sample_posterior_tables(12, 2026_9999);
+    assert_eq!(posts.len(), 12);
+    let hi_col = fips.len() + pumas.len();
+    let q_sp = [(0usize, false), (fips.len(), false), (hi_col, false)]; // STATE_01 & PUMA_00100 & HIGH_1
+    let tr_p = (0..n)
+        .filter(|&r| q_sp.iter().all(|&(col, neg)| table.get_bit(r, col) != neg))
+        .count() as f64
+        / n as f64;
+    let pt_est = t6c.evaluate_query(&q_sp, None);
+    let draws: Vec<f64> = posts.iter().map(|pt| pt.evaluate_query(&q_sp, None)).collect();
+    let mean_d = draws.iter().sum::<f64>() / draws.len() as f64;
+    let var_d = draws.iter().map(|v| (v - mean_d).powi(2)).sum::<f64>() / (draws.len() - 1) as f64;
+    let sd_d = var_d.sqrt();
+    assert!(sd_d > 1e-4 && sd_d < 0.02, "unexpected posterior SD: {sd_d:.6}");
+    assert!((mean_d - pt_est).abs() < 0.008, "posterior mean drifted from point est: mean={mean_d:.5} pt={pt_est:.5}");
+    assert!((mean_d - tr_p).abs() < 0.012, "posterior mean missed truth: mean={mean_d:.5} true={tr_p:.5}");
 }

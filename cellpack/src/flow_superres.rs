@@ -859,12 +859,12 @@ impl GlobalStructuralRules {
         let state_cat_pos = schema.find_cat_attr_pos("STATE");
         let puma_cat_pos = schema.find_cat_attr_pos("PUMA");
         let structural = StructuralGraph::build(table, schema, k_min, state_cat_pos, puma_cat_pos);
-        let cont_partitions = schema
+        let cont_partitions: Vec<ContAtomicPartition> = schema
             .cont_attr_indices
             .iter()
             .map(|&ai| ContAtomicPartition::from_attr(&schema.attributes[ai]))
             .collect();
-        let cont_dominance = detect_cont_dominance(table, schema, k_min);
+        let cont_dominance = detect_cont_dominance(table, schema, &cont_partitions, k_min);
         let cont_grid_steps = detect_cont_grid_steps(table, schema);
         Self {
             structural,
@@ -884,6 +884,9 @@ impl GlobalStructuralRules {
     fn check_hard_rule(&self, col: usize, drawn_bits: &[u64]) -> Option<bool> {
         let rules = self.structural.col_rules.get(col)?;
         for rule in rules {
+            if !rule.parent_is_exact_partition {
+                continue;
+            }
             for &ec in &rule.exc_cols {
                 if ((drawn_bits[ec >> 6] >> (ec & 63)) & 1) != 0 {
                     return Some(false);
